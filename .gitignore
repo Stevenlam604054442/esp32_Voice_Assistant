@@ -1,0 +1,123 @@
+# =========================================================
+# ESP32 Voice Assistant Project - .gitignore
+# Generated for: ESP32 (Arduino) + Python FastAPI Server
+# =========================================================
+
+# -------------------- ESP32 / Arduino --------------------
+# 编译输出
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.sym
+*.obj
+*.o
+*.d
+*.dep
+
+# 构建临时文件
+build/
+eeprom/
+
+# Arduino IDE 临时文件
+*.bak
+*.tmp
+*.swp
+*~
+
+# -------------------- Python --------------------
+# 字节码缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# 虚拟环境
+venv/
+env/
+.venv/
+ENV/
+
+# 分发/打包
+dist/
+build/
+*.egg-info/
+*.egg
+*.whl
+
+# Python IDE
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+.project
+.pydevproject
+.settings/
+
+# -------------------- 敏感配置（重要！）--------------------
+# 包含 API 密钥的配置文件
+config.py
+.env
+.env.local
+.env.*.local
+
+# 如果需要模板，请使用 config.example.py
+# config.example.py
+
+# -------------------- 日志与临时文件 --------------------
+*.log
+logs/
+temp/
+tmp/
+*.tmp
+*.temp
+
+# -------------------- 操作系统 --------------------
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# Linux
+*~
+.fuse_hidden*
+.directory
+.Trash-*
+
+# -------------------- 模型与大数据文件 --------------------
+# Whisper 模型缓存（通常很大，不建议提交）
+*.pt
+*.onnx
+model_cache/
+models/
+
+# Hugging Face 缓存
+.cache/huggingface/
+
+# -------------------- 其他 --------------------
+# 测试覆盖率
+htmlcov/
+.coverage
+.coverage.*
+coverage.xml
+*.cover
+.hypothesis/
+.pytest_cache/
+nosetests.xml
+
+# mypy
+.mypy_cache/
+.dmypy.json
+dmypy.json
+
+# Jupyter Notebook
+.ipynb_checkpoints/
+
+# ruff
+.ruff_cache/
