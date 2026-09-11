@@ -14,7 +14,7 @@
 // 参数
 // ============================================================
 
-#define OLED_BUF_LEN 1024
+#define OLED_BUF_LEN 2048
 #define BUTTON_PIN 46
 #define I2S_SCK  4
 #define I2S_WS   5
@@ -29,7 +29,7 @@
 #define PLAYER_DIN  11
 #define PLAYER_BCLK 12
 #define PLAYER_LRC  13
-#define PLAYER_VOLUME 0.1f
+#define PLAYER_VOLUME 0.2f
 // ============================================================
 // 设备状态
 // ============================================================
@@ -190,6 +190,7 @@ void websocket_event_handler(
         {
             Serial.println("WebSocket断开");
             websocket_connected = false;
+            voice_state = VOICE_IDLE;
             break;
         }
 
@@ -207,18 +208,45 @@ void websocket_event_handler(
         {
             Serial.print("收到文本：");
             Serial.println((char *)payload);
-
-            if (strstr((char *)payload, "audio_start"))
+            String text = (char *)payload;
+            if (text == "audio_start")
             {
                 Serial.println("准备接收音频");
                 player_on();
                 player_receiving = true;
             }
-            else if (strstr((char *)payload, "audio_end"))
+            else if (text == "audio_end")
             {
                 Serial.println("音频接收完成");
                 player_off();
+                vTaskDelay(
+                        pdMS_TO_TICKS(500)
+                    );
                 player_receiving = false;
+            }
+            else if(text.startsWith("ASR:"))
+            {
+                snprintf(
+                    message,
+                    OLED_BUF_LEN,
+                    "%s",
+                    text.substring(4).c_str()
+                );
+                Serial.print("用户说：");
+                Serial.println(text.substring(4));
+
+            }
+            else if(text.startsWith("AI:"))
+            {
+                snprintf(
+                    message,
+                    OLED_BUF_LEN,
+                    "%s",
+                    text.substring(3).c_str()
+                );
+
+                Serial.print("AI回答：");
+                Serial.println(text.substring(3));
             }
 
             break;
@@ -411,7 +439,7 @@ void task_voice(void *pvParameters)
         switch (voice_state)
         {
             case VOICE_IDLE:
-                screen_show(0,wifiText.c_str(),"打开开关跟我聊天吧");
+                screen_show(0,wifiText.c_str(),"按下开关跟我聊天吧");
                 if (
                     xSemaphoreTake(
                         voice_StartSemaphore,
@@ -441,7 +469,7 @@ void task_voice(void *pvParameters)
                 Serial.println(
                     "正在录音..."
                 );
-                screen_show(0,wifiText.c_str(),"要跟我说什么...");
+                screen_show(0,wifiText.c_str(),"录音中");
                 // 暂时先等待松开
 
                 if (
@@ -482,6 +510,7 @@ void task_voice(void *pvParameters)
                         {
                             Serial.println("等待音频上传超时");
                             audio_samples_state[x] = BUFFER_EMPTY;
+                            voice_state = VOICE_IDLE;
                             break;
                         }
                         vTaskDelay(
@@ -494,29 +523,43 @@ void task_voice(void *pvParameters)
                     upload_state=0;
                 }
                 
-
+                vTaskDelay(
+                        pdMS_TO_TICKS(100)
+                    ); 
                 if(player_receiving == true)voice_state = VOICE_PLAYING;
             }
                 break;
 
 
             case VOICE_PLAYING:
-
+            {
                 Serial.println(
                     "正在播放..."
                 );
-                screen_show(0,wifiText.c_str(),"正在播放...");
-                // 暂时模拟播放
-
-                while(player_receiving == true){
-                    vTaskDelay(pdMS_TO_TICKS(10));
+                int x=0;
+                bool showcomplete=false;
+                uint32_t startTime = millis();
+                screen_show(x,wifiText.c_str(),message);
+                vTaskDelay(pdMS_TO_TICKS(50));
+                while(player_receiving == true||showcomplete==false){
+                    vTaskDelay(pdMS_TO_TICKS(1));
+                    screen_show(x,wifiText.c_str(),message);
+                    if(u8g2.getUTF8Width(message) + x >= 120)x-=1;
+                    else showcomplete=true;
+                    if(millis() - startTime > 120000)
+                        {
+                            Serial.println("等待语音播放超时");
+                            player_receiving = false;
+                            break;
+                        }
                 }
+                vTaskDelay(pdMS_TO_TICKS(2000));
                 voice_state = VOICE_IDLE;
 
                 Serial.println(
                     "回到空闲状态"
                 );
-
+            }
                 break;
         }
     }
@@ -813,12 +856,12 @@ void setup()
     Serial.println(
         "ESP32-S3 AI语音助手启动"
     );
-
+    player_init();
     audio_init();
     oled_init();
     WIFI_init();
     websocket_init();
-    player_init();
+    
     // ========================================================
     // 创建FreeRTOS任务
     // ========================================================
