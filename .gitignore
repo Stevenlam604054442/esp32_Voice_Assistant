@@ -121,3 +121,18 @@ dmypy.json
 
 # ruff
 .ruff_cache/
+
+# 本机密钥与 WiFi，只提交 example
+secrets.h
+config_v2.py
+Voice_server/config_v2.py
+voice_assistant_v2/secrets.h
+
+# 调试录音与下载分片
+*.wav
+g2pw_parts/
+*.tar.gz
+*.tar.bz2
+
+# Piper 中文音素数据，体积大，本机保留，不提交
+Voice_server/g2pW/

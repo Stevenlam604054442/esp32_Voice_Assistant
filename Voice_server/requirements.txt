@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+websockets
+openai
+numpy
+sherpa-onnx
+piper-tts
+faster-whisper
