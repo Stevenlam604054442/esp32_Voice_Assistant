@@ -2,7 +2,7 @@
 
 基于 Arduino 的 ESP32-S3 语音助手：设备端负责按键说话、录音上传和播放，后端负责语音识别、大模型对话和语音合成。助手人格叫「小满」。
 
-当前在用的是 v2。仓库里的 `Voice_Assistant/` 和 `Voice_server/server.py` 是更早的一版，保留作对照。
+当前在用的是 v2：设备端 `voice_assistant_v2/`，后端 `Voice_server/server_v2.py`。
 
 ## 项目结构
 
@@ -19,8 +19,6 @@ esp32/
 │   ├── zh_CN-xiao_ya-medium.onnx    # 本地 Piper 小雅，需自行放置
 │   └── models/
 │       └── sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17/
-├── Voice_Assistant/                 # 旧版设备端
-├── Voice_server/server.py           # 旧版后端
 ├── .gitignore
 └── README.md
 ```
