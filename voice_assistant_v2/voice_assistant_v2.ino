@@ -2,7 +2,7 @@
 // ESP32-S3 AI智能语音助手 —— 设备端 v2（Arduino）
 //
 // 相对优化版的关键修正（见 review_10.md）：
-// 1. 上下行控制帧统一为 JSON（带 id）；二进制仍是 PCM
+// 1. 上下行控制帧统一为 JSON（带 id）；上行二进制仍是 PCM，下行播放为裸 Opus（audio_start.codec=opus）
 // 2. 处理 busy/error：立刻回空闲并提示，不再干等到超时
 // 3. 断线后续传：空闲时若收到 audio_start，仍进入播放（不再丢二进制）
 // 4. 播放中按键：先发 cancel，再开始新录音（真正打断）
@@ -13,17 +13,25 @@
 #include <U8g2lib.h>
 #include <Arduino.h>
 #include <WiFi.h>
+#include <DNSServer.h>
+#include <WebServer.h>
+#include <Preferences.h>
 #include <ESP_I2S.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
+#include "esp_heap_caps.h"
 #include <WebSocketsClient.h>
 #include <atomic>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include "secrets.h"
+// 下行 Opus 解码：Arduino 库管理器安装 pschatzmann/codec-opus（提供 opus.h）
+// 不要整套装 audio-tools，只要 codec-opus 即可
+#include <opus.h>
 
 struct Ctrl;
 
@@ -32,13 +40,14 @@ struct Ctrl;
 // ============================================================
 #define OLED_BUF_LEN 2048
 #define BUTTON_PIN 46
+#define PROV_BUTTON_PIN 15
 #define I2S_SCK  4
 #define I2S_WS   5
 #define I2S_SD   6
 #define AUDIO_SAMPLES 2048
 // 有 PSRAM 时用更多块，降低上传抖动时的丢块
 #define AUDIO_SAMPLES_LENGTH_PSRAM 48
-#define AUDIO_SAMPLES_LENGTH_IRAM  16
+#define AUDIO_SAMPLES_LENGTH_IRAM  12
 #define AUDIO_CHUNK_BYTES (AUDIO_SAMPLES * sizeof(int16_t))
 #define OLED_SCL 17
 #define OLED_SDA 18
@@ -59,7 +68,9 @@ static const uint32_t PLAY_TAIL_MS          = 500;
 static const uint32_t PLAY_HOLD_MS          = 2000;
 static const uint32_t SCROLL_STEP_MS        = 40;
 static const uint32_t DISPLAY_PERIOD_MS     = 40;
-static const size_t   PLAY_STREAM_BYTES     = 65536; // ~2 秒，样品改放 PSRAM 后内部堆更宽裕
+// 有 PSRAM 时播放缓冲 64KB（约 2 秒）；没有时用 48KB（约 1.5 秒），对齐后端 1.5 秒提前量
+static const size_t   PLAY_STREAM_BYTES_PSRAM = 65536;
+static const size_t   PLAY_STREAM_BYTES_IRAM  = 49152; // 1.5 秒，对齐后端 PLAY_LEAD_SECONDS=1.5，避免开机提前量把播放缓冲挤爆
 static const size_t   PLAY_PREBUFFER_BYTES  = 8000;  // 约 0.25 秒，攒够再开播。原来 0.5 秒会推迟出声
 static const uint32_t DRAIN_GRACE_MS        = 200;  // 一块采集约 128ms，留一点余量即可
 
@@ -101,8 +112,27 @@ static std::atomic<uint32_t> discarded_chunks{0};
 static std::atomic<bool> upload_sent_audio{false};
 static std::atomic<uint32_t> play_dropped_bytes{0};
 static std::atomic<bool> expect_resume{false}; // 断线时若在处理/播放，重连后仍可收回答
-static std::atomic<uint32_t> play_written_bytes{0}; // 本次 audio_start 之后真正写进 I2S 的字节
-static std::atomic<uint32_t> play_base_bytes{0};    // 续传时服务器已经发过的字节
+// 配网键打断后，丢掉这一轮后端续传的回答。下一次开始录音才重新接收。
+static std::atomic<bool> discard_reply_until_record{false};
+static std::atomic<uint32_t> play_written_bytes{0}; // 本次 audio_start 之后真正写进 I2S 的字节（PCM）
+static std::atomic<uint32_t> play_base_bytes{0};    // 续传时服务器已经发过的 PCM 字节
+// 下行 codec：audio_start 带 "codec":"opus" 时为 true；缺省仍按 PCM，避免旧后端误伤
+static bool reply_is_opus = false;
+static OpusDecoder* opus_decoder = nullptr;
+// 解码输出最多 120ms @ 16kHz 单声道 = 1920 采样
+static int16_t opus_pcm_out[1920];
+// 串口实测 opus_decoder_get_size(1) = 17776。
+// ps_malloc 和 malloc 都失败，说明运行时堆里拿不到这一块。
+// 改成编译期静态数组，链接时就占好，不依赖运行时堆。
+static const size_t OPUS_DECODER_MEM_BYTES = 20480;
+alignas(8) static uint8_t opus_decoder_mem[OPUS_DECODER_MEM_BYTES];
+static bool opus_decoder_alloc_failed = false;
+
+// Opus 解码会在栈上用 alloca，常见要 30KB 左右。
+// 解码放回 WebSocket 回调，回调跑在 Arduino loop 任务里。
+// loop 栈已用 SET_LOOP_TASK_STACK_SIZE 加到 36KB。
+// 不再单独建 OpusDecode 任务：那个 40KB 栈 PSRAM 和内部内存都创建失败。
+// 也不再为 Opus 包开 96 深的队列，省下大约 39KB，避免把内部内存挤掉导致上传发送失败。
 
 struct SubCue {
     uint32_t pcm;
@@ -135,6 +165,16 @@ static QueueHandle_t upload_cmd_q = NULL;
 static SemaphoreHandle_t ws_mutex = NULL;
 static SemaphoreHandle_t text_mutex = NULL;
 static StreamBufferHandle_t play_stream = NULL;
+static std::atomic<bool> upload_task_ok{false};
+static size_t play_stream_bytes = PLAY_STREAM_BYTES_IRAM;
+
+// Arduino loop 任务默认 8KB 栈。Opus 解码会在栈上临时要大约 30KB。
+// 这里直接定义 getArduinoLoopTaskStackSize，不用 SET_LOOP_TASK_STACK_SIZE。
+// 那个宏会展开成一个函数。如果放在文件开头的 #include 中间，Arduino 会把
+// 后面函数的原型自动插到 enum EventType、struct Ctrl 前面，编译就会报这些类型没声明。
+size_t getArduinoLoopTaskStackSize() {
+    return 36 * 1024;
+}
 
 static inline int16_t* sample_block(uint8_t idx) {
     return samples_flat + ((size_t)idx * AUDIO_SAMPLES);
@@ -179,8 +219,18 @@ static long json_get_long(const char* json, const char* key, long def) {
 // 工具
 // ============================================================
 static void post_event(EventType t) {
+    if (!event_q) return;
     Event e{t, session_id.load()};
-    if (event_q) xQueueSend(event_q, &e, 0);
+    // 关键控制事件短等一下，避免队列短暂满时把 busy/error/上传结果丢掉
+    TickType_t wait = 0;
+    if (t == EVT_UPLOAD_DONE || t == EVT_UPLOAD_FAILED || t == EVT_BUSY ||
+        t == EVT_ERROR || t == EVT_REPLY_AUDIO_START || t == EVT_PLAY_DRAINED ||
+        t == EVT_WS_DISCONNECTED || t == EVT_WS_CONNECTED) {
+        wait = pdMS_TO_TICKS(20);
+    }
+    if (xQueueSend(event_q, &e, wait) != pdTRUE) {
+        Serial.printf("事件队列满，丢事件 %d\n", (int)t);
+    }
 }
 
 static void store_message_cstr(const char* s) {
@@ -232,22 +282,314 @@ static void player_init() {
 static inline void player_on()  { digitalWrite(PLAYER_SD, HIGH); }
 static inline void player_off() { digitalWrite(PLAYER_SD, LOW); }
 
-static void WIFI_init() {
+// 配网：NVS 里有记录就用记录连路由器；没有记录才开热点。
+// 断线后只重连，不再开热点。
+// 配网键 GPIO15：短按进入配网，配网中再短按则放弃并回到原来的网络。
+// 长按先空着，留给以后的局域网 OTA。
+static const char* PROV_AP_SSID = "Xiaoman-Setup";
+static const byte DNS_PORT = 53;
+static const uint32_t PROV_LONG_MS = 2000;
+
+static char cfg_ssid[33] = {0};
+static char cfg_pass[65] = {0};
+static char cfg_host[64] = {0};
+static bool prov_saved = false;
+static bool prov_routes_ready = false;
+static std::atomic<bool> prov_active{false};
+static std::atomic<bool> prov_short_press{false};
+static std::atomic<bool> prov_button_task_ready{false};
+static std::atomic<bool> websocket_started{false};
+static std::atomic<bool> websocket_begun{false};
+
+struct ProvButton {
+    bool raw_last = false;
+    bool stable = false;
+    uint32_t changed_at = 0;
+    uint32_t down_at = 0;
+    bool inited = false;
+};
+static ProvButton prov_btn;
+
+static void prov_button_poll() {
+    if (!prov_btn.inited) {
+        pinMode(PROV_BUTTON_PIN, INPUT_PULLDOWN);
+        bool r = digitalRead(PROV_BUTTON_PIN) == HIGH;
+        prov_btn.raw_last = r;
+        prov_btn.stable = r;
+        prov_btn.changed_at = millis();
+        prov_btn.inited = true;
+    }
+    bool raw = digitalRead(PROV_BUTTON_PIN) == HIGH;
+    uint32_t now = millis();
+    if (raw != prov_btn.raw_last) {
+        prov_btn.raw_last = raw;
+        prov_btn.changed_at = now;
+    }
+    if (raw != prov_btn.stable && (now - prov_btn.changed_at) >= DEBOUNCE_MS) {
+        prov_btn.stable = raw;
+        if (prov_btn.stable) {
+            prov_btn.down_at = now;
+        } else {
+            uint32_t held = now - prov_btn.down_at;
+            if (held < PROV_LONG_MS) {
+                prov_short_press = true;
+                Serial.println("配网键短按");
+            } else {
+                Serial.println("配网键长按，留给以后的 OTA");
+            }
+        }
+    }
+}
+
+static bool take_prov_short_press() {
+    return prov_short_press.exchange(false);
+}
+
+static DNSServer dns_server;
+static WebServer prov_server(80);
+
+static void copy_cstr(char* dst, size_t n, const char* src) {
+    if (!src) src = "";
+    strncpy(dst, src, n - 1);
+    dst[n - 1] = '\0';
+}
+
+static void normalize_server_host(char* host, size_t n);
+
+static bool load_net_from_nvs() {
+    Preferences prefs;
+    if (!prefs.begin("netcfg", true)) return false;
+    bool has = prefs.isKey("ssid");
+    String ssid = prefs.getString("ssid", "");
+    String pass = prefs.getString("pass", "");
+    String host = prefs.getString("host", "");
+    prefs.end();
+    if (!has || ssid.length() == 0) return false;
+    copy_cstr(cfg_ssid, sizeof(cfg_ssid), ssid.c_str());
+    copy_cstr(cfg_pass, sizeof(cfg_pass), pass.c_str());
+    copy_cstr(cfg_host, sizeof(cfg_host), host.c_str());
+    normalize_server_host(cfg_host, sizeof(cfg_host));
+    return true;
+}
+
+static void save_net_to_nvs() {
+    Preferences prefs;
+    prefs.begin("netcfg", false);
+    prefs.putString("ssid", cfg_ssid);
+    prefs.putString("pass", cfg_pass);
+    prefs.putString("host", cfg_host);
+    prefs.end();
+}
+
+
+// 配网页里如果写成 ws://IP:8000/ws，库会把整串当主机名，IP 看着对也连不上。
+// 只留下主机名或 IPv4，端口固定用 SERVER_PORT。
+static void normalize_server_host(char* host, size_t n) {
+    if (!host || n == 0) return;
+    char* s = host;
+    while (*s == ' ' || *s == '\t') s++;
+    const char* schemes[] = {"ws://", "wss://", "http://", "https://"};
+    for (size_t i = 0; i < 4; i++) {
+        size_t len = strlen(schemes[i]);
+        if (strncasecmp(s, schemes[i], len) == 0) {
+            s += len;
+            break;
+        }
+    }
+    char* slash = strchr(s, '/');
+    if (slash) *slash = '\0';
+    // IPv4 后面的 :8000 去掉。不处理 IPv6。
+    char* colon = strrchr(s, ':');
+    if (colon && strchr(s, ':') == colon) {
+        bool digits = colon[1] != '\0';
+        for (char* q = colon + 1; *q; q++) {
+            if (*q < '0' || *q > '9') { digits = false; break; }
+        }
+        if (digits) *colon = '\0';
+    }
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) {
+        s[--len] = '\0';
+    }
+    if (s != host) memmove(host, s, len + 1);
+}
+
+static String html_escape(const char* s) {
+    String out;
+    if (!s) return out;
+    for (const char* p = s; *p; p++) {
+        switch (*p) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out += *p; break;
+        }
+    }
+    return out;
+}
+
+static void prov_send_form() {
+    String page;
+    page.reserve(1800);
+    page += F("<!DOCTYPE html><html lang='zh-CN'><head><meta charset='utf-8'>");
+    page += F("<meta name='viewport' content='width=device-width,initial-scale=1'>");
+    page += F("<title>小满配网</title></head><body>");
+    page += F("<h3>小满配网</h3>");
+    page += F("<form method='POST' action='/save'>");
+    // 把上次保存的 WiFi 名、密码、服务器地址填进输入框。第一次配网时这三项是空的。
+    page += F("<p>WiFi 名称<br><input name='ssid' value='");
+    page += html_escape(cfg_ssid);
+    page += F("'></p>");
+    page += F("<p>WiFi 密码<br><input name='pass' type='password' value='");
+    page += html_escape(cfg_pass);
+    page += F("'></p>");
+    page += F("<p>（没密码的网络，密码留空）</p>");
+    page += F("<p>服务器地址<br><input name='host' value='");
+    page += html_escape(cfg_host);
+    page += F("'></p>");
+    page += F("<p><button type='submit'>保存</button></p>");
+    page += F("</form></body></html>");
+    prov_server.send(200, "text/html; charset=utf-8", page);
+}
+
+static void prov_handle_save() {
+    String ssid = prov_server.arg("ssid");
+    String pass = prov_server.arg("pass");
+    String host = prov_server.arg("host");
+    ssid.trim();
+    host.trim();
+    if (ssid.length() == 0) {
+        prov_server.send(400, "text/html; charset=utf-8", "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><body><p>WiFi 名称不能为空</p></body></html>");
+        return;
+    }
+    if (host.length() == 0 && cfg_host[0] == '\0') {
+        prov_server.send(400, "text/html; charset=utf-8", "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><body><p>服务器地址不能为空</p></body></html>");
+        return;
+    }
+    copy_cstr(cfg_ssid, sizeof(cfg_ssid), ssid.c_str());
+    copy_cstr(cfg_pass, sizeof(cfg_pass), pass.c_str());  // 留空就存空密码，给没密码的网络
+    if (host.length() > 0) copy_cstr(cfg_host, sizeof(cfg_host), host.c_str());
+    normalize_server_host(cfg_host, sizeof(cfg_host));
+    save_net_to_nvs();
+    prov_server.send(200, "text/html; charset=utf-8",
+        "<!DOCTYPE html><html lang='zh-CN'><meta charset='utf-8'><body><p>已保存，热点即将关闭。</p></body></html>");
+    prov_saved = true;
+}
+
+static void prov_redirect_root() {
+    prov_server.sendHeader("Location", "http://192.168.4.1/", true);
+    prov_server.send(302, "text/plain", "");
+}
+
+static void prov_draw_prompt(int scroll_x) {
+    u8g2.clearBuffer();
+    u8g2.drawUTF8(0, 12, "配网模式");
+    u8g2.drawUTF8(scroll_x, 30, "手机连接 Xiaoman-Setup 热点配网");
+    u8g2.sendBuffer();
+}
+
+static void run_provisioning() {
+    prov_saved = false;
+    prov_active = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP(PROV_AP_SSID);
+    delay(200);
+    IPAddress ap_ip = WiFi.softAPIP();
+    dns_server.start(DNS_PORT, "*", ap_ip);
+
+    if (!prov_routes_ready) {
+        prov_server.on("/", HTTP_GET, prov_send_form);
+        prov_server.on("/save", HTTP_POST, prov_handle_save);
+        prov_server.onNotFound(prov_redirect_root);
+        prov_routes_ready = true;
+    }
+    prov_server.begin();
+
+    Serial.print("配网热点: ");
+    Serial.println(PROV_AP_SSID);
+    Serial.print("配网页: http://");
+    Serial.println(ap_ip);
+
+    const char* prompt = "手机连接 Xiaoman-Setup 热点配网";
+    int text_w = u8g2.getUTF8Width(prompt);
+    int scroll_x = 0;
+    uint32_t scroll_at = millis();
+    prov_draw_prompt(0);
+
+    while (!prov_saved) {
+        if (!prov_button_task_ready.load()) prov_button_poll();
+        if (take_prov_short_press()) {
+            if (cfg_ssid[0] != '\0') {
+                Serial.println("配网键：退出配网，不保存");
+                break;
+            }
+            Serial.println("还没有保存过网络，继续配网");
+        }
+        dns_server.processNextRequest();
+        prov_server.handleClient();
+
+        uint32_t now = millis();
+        if (text_w > 128 && (now - scroll_at) >= SCROLL_STEP_MS) {
+            scroll_at = now;
+            scroll_x -= 1;
+            if (scroll_x <= -text_w) scroll_x = 128;
+            prov_draw_prompt(scroll_x);
+        }
+        delay(2);
+    }
+    if (prov_saved) delay(1500);
+    prov_server.stop();
+    dns_server.stop();
+    WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.println("WiFi开始连接...");
+    prov_active = false;
+    // 收尾这段延时里按下的配网键不算数，否则一退出又立刻重新进入配网
+    prov_short_press = false;
+}
+
+static void WIFI_init() {
+    if (load_net_from_nvs()) {
+        Serial.println("NVS 已有配网记录，直接连路由器");
+    } else {
+        Serial.println("NVS 没有配网记录，进入配网");
+        run_provisioning();
+    }
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);  // 关掉 WiFi 省电休眠，减少收包被推迟造成的播放空档
+    WiFi.begin(cfg_ssid, cfg_pass);
+    Serial.print("WiFi开始连接: ");
+    Serial.println(cfg_ssid);
 }
 
 static void WiFiTask(void *pvParameters) {
     bool last = false;
+    // 开机 WiFi.begin 之后先让它自己连。任务一启动就 reconnect，会撞上
+    // “sta is connecting, return error”。
+    uint32_t last_reconnect_at = millis();
     for (;;) {
-        bool now = (WiFi.status() == WL_CONNECTED);
+        wl_status_t st = WiFi.status();
+        bool now = (st == WL_CONNECTED);
         if (now != last) {
             if (now) { Serial.print("WiFi连接成功，IP: "); Serial.println(WiFi.localIP()); }
-            else       Serial.println("WiFi断开");
+            else       Serial.printf("WiFi断开 status=%d\n", (int)st);
             last = now;
         }
-        if (!now) WiFi.reconnect();
+        // 只有明确失败/断开才重连。connecting / idle / scanning 时不要 WiFi.reconnect()。
+        bool really_down = (st == WL_DISCONNECTED || st == WL_CONNECTION_LOST ||
+                            st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
+        if (really_down && !prov_active.load()) {
+            uint32_t t = millis();
+            if (t - last_reconnect_at >= 8000) {
+                Serial.println("WiFi 重连");
+                WiFi.disconnect(false);
+                WiFi.begin(cfg_ssid, cfg_pass);
+                last_reconnect_at = t;
+            }
+        } else if (now) {
+            last_reconnect_at = millis();
+        }
         vTaskDelay(pdMS_TO_TICKS(3000));
     }
 }
@@ -255,24 +597,78 @@ static void WiFiTask(void *pvParameters) {
 // ============================================================
 // WebSocket
 // ============================================================
-static void push_reply_audio(const uint8_t* payload, size_t length) {
-    // v2：只要已收到 audio_start（reply_started），就收；允许从空闲被拉进播放
-    if (payload == NULL || !reply_started.load()) return;
-    size_t n = length / 2;
+static void push_pcm_to_play_stream(const int16_t* samples, int nsamples) {
+    if (samples == NULL || nsamples <= 0) return;
     int16_t tmp[128];
-    size_t i = 0;
-    while (i < n) {
-        size_t c = n - i;
+    int i = 0;
+    while (i < nsamples) {
+        int c = nsamples - i;
         if (c > 128) c = 128;
-        for (size_t k = 0; k < c; k++) {
-            int16_t s;
-            memcpy(&s, payload + (i + k) * 2, sizeof(s));
-            tmp[k] = (int16_t)(s * PLAYER_VOLUME);
+        for (int k = 0; k < c; k++) {
+            tmp[k] = (int16_t)(samples[i + k] * PLAYER_VOLUME);
         }
-        size_t sent = xStreamBufferSend(play_stream, tmp, c * 2, 0);
-        if (sent < c * 2) play_dropped_bytes += (uint32_t)(c * 2 - sent);
+        size_t sent = xStreamBufferSend(play_stream, tmp, (size_t)c * 2, 0);
+        if (sent < (size_t)c * 2) play_dropped_bytes.fetch_add((uint32_t)((size_t)c * 2 - sent));
         i += c;
     }
+}
+
+static bool ensure_opus_decoder() {
+    if (opus_decoder != nullptr) {
+        opus_decoder_ctl(opus_decoder, OPUS_RESET_STATE);
+        return true;
+    }
+    if (opus_decoder_alloc_failed) return false;
+
+    int need = opus_decoder_get_size(1);
+    if (need <= 0 || (size_t)need > OPUS_DECODER_MEM_BYTES) {
+        opus_decoder_alloc_failed = true;
+        Serial.printf("Opus 解码器静态空间不够 need=%d have=%u\n",
+                      need, (unsigned)OPUS_DECODER_MEM_BYTES);
+        return false;
+    }
+    opus_decoder = (OpusDecoder*)opus_decoder_mem;
+    int err = opus_decoder_init(opus_decoder, (opus_int32)SAMPLE_RATE_HZ, 1);
+    if (err != OPUS_OK) {
+        opus_decoder_alloc_failed = true;
+        Serial.printf("Opus 解码器初始化失败 err=%d\n", err);
+        opus_decoder = nullptr;
+        return false;
+    }
+    Serial.printf("Opus 解码器就绪 (%d bytes，静态)\n", need);
+    return true;
+}
+
+static void push_reply_audio(const uint8_t* payload, size_t length) {
+    // v2：只要已收到 audio_start（reply_started），就收；允许从空闲被拉进播放
+    if (discard_reply_until_record.load()) return;
+    if (payload == NULL || !reply_started.load()) return;
+
+    if (reply_is_opus) {
+        // 一个 WebSocket 二进制消息 = 一个裸 Opus 包。
+        // 在 loop 回调里解码。loop 栈已经加到 36KB，够 Opus 用。
+        if (length == 0) return;
+        if (opus_decoder == nullptr && !ensure_opus_decoder()) return;
+        int nsamples = opus_decode(
+            opus_decoder,
+            payload,
+            (opus_int32)length,
+            opus_pcm_out,
+            1920,
+            0
+        );
+        if (nsamples < 0) {
+            Serial.printf("Opus 解码失败 %d\n", nsamples);
+            return;
+        }
+        push_pcm_to_play_stream(opus_pcm_out, nsamples);
+        return;
+    }
+
+    // 兼容：没有 codec 字段时仍按 PCM
+    size_t n = length / 2;
+    const int16_t* samples = (const int16_t*)payload;
+    push_pcm_to_play_stream(samples, (int)n);
 }
 
 static void handle_ctrl_json(const char* json) {
@@ -280,7 +676,26 @@ static void handle_ctrl_json(const char* json) {
     if (!json_get_string(json, "type", typ, sizeof(typ))) return;
 
     if (strcmp(typ, "audio_start") == 0) {
-        Serial.println("准备接收音频");
+        if (discard_reply_until_record.load()) {
+            Serial.println("配网打断后的旧回答，丢弃 audio_start");
+            return;
+        }
+        char codec[16];
+        reply_is_opus = false;
+        if (json_get_string(json, "codec", codec, sizeof(codec)) && strcmp(codec, "opus") == 0) {
+            if (!ensure_opus_decoder()) {
+                Serial.println("Opus 解码器不可用，放弃本轮播放");
+                set_hint("解码器不可用");
+                post_event(EVT_ERROR);
+                return;
+            }
+            reply_is_opus = true;
+            Serial.println("准备接收 Opus 音频");
+        } else {
+            Serial.println("准备接收 PCM 音频");
+        }
+        // 新一轮下行前清空播放缓冲，避免旧 PCM 和新回答叠在一起
+        play_flush_req.fetch_add(1);
         reply_started = true;
         reply_end_seen = false;
         reply_drained = false;
@@ -343,17 +758,29 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
         post_event(EVT_WS_CONNECTED);
         break;
     case WStype_DISCONNECTED:
-        Serial.println("WebSocket断开");
+        Serial.print("WebSocket断开");
+        Serial.print(WiFi.status() == WL_CONNECTED ? " WiFi OK" : " WiFi OFF");
+        if (payload != NULL && length > 0) {
+            Serial.print(" 原因: ");
+            Serial.write(payload, length);
+        }
+        Serial.println();
         ws_connected = false;
         post_event(EVT_WS_DISCONNECTED);
         break;
     case WStype_ERROR:
         Serial.println("WebSocket发生错误");
         ws_connected = false;
+        post_event(EVT_WS_DISCONNECTED);
         break;
     case WStype_TEXT: {
         // 兼容：仍接受旧的纯文本协议，方便对照
         if (length == 11 && memcmp(payload, "audio_start", 11) == 0) {
+            if (discard_reply_until_record.load()) {
+                Serial.println("配网打断后的旧回答，丢弃 audio_start");
+                break;
+            }
+            reply_is_opus = false; // 旧纯文本协议仍按 PCM
             reply_started = true;
             post_event(EVT_REPLY_AUDIO_START);
             break;
@@ -380,13 +807,15 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
             store_message_cstr(tmp);
             break;
         }
-        // JSON
-        char* buf = (char*)malloc(length + 1);
-        if (!buf) break;
-        memcpy(buf, payload, length);
-        buf[length] = '\0';
-        handle_ctrl_json(buf);
-        free(buf);
+        // JSON：用静态缓冲，避免 WebSocket 回调里 malloc 失败/堆碎片丢控制帧
+        static char json_buf[OLED_BUF_LEN + 64];
+        if (length >= sizeof(json_buf)) {
+            Serial.printf("控制帧过长 %u，截断处理\n", (unsigned)length);
+            length = sizeof(json_buf) - 1;
+        }
+        memcpy(json_buf, payload, length);
+        json_buf[length] = '\0';
+        handle_ctrl_json(json_buf);
         break;
     }
     case WStype_BIN:
@@ -398,10 +827,35 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
 }
 
 static void websocket_init() {
-    webSocket.begin(SERVER_HOST, SERVER_PORT, "/ws");
+    // 只注册回调。WiFi 还没拿到 IP 时不要 begin，否则库会连失败并刷 Header response timeout。
     webSocket.onEvent(websocket_event_handler);
     webSocket.setReconnectInterval(5000);
-    Serial.println("WebSocket启动");
+    websocket_started = true;
+    Serial.printf("WebSocket已就绪，等待 WiFi 后连接 %s:%d/ws\n", cfg_host, SERVER_PORT);
+}
+
+static void websocket_ensure_begun() {
+    if (!websocket_started.load() || ws_mutex == NULL) return;
+    if (cfg_host[0] == '\0') return;
+    if (websocket_begun.load()) return;
+    xSemaphoreTake(ws_mutex, portMAX_DELAY);
+    if (!websocket_begun.load()) {
+        Serial.printf("WebSocket目标: %s:%d/ws\n", cfg_host, SERVER_PORT);
+        webSocket.begin(cfg_host, SERVER_PORT, "/ws");
+        websocket_begun = true;
+        Serial.println("WebSocket启动");
+    }
+    xSemaphoreGive(ws_mutex);
+}
+
+static void websocket_restart_with_saved_host() {
+    if (!websocket_started.load() || ws_mutex == NULL) return;
+    xSemaphoreTake(ws_mutex, portMAX_DELAY);
+    webSocket.disconnect();
+    Serial.printf("WebSocket目标: %s:%d/ws\n", cfg_host, SERVER_PORT);
+    webSocket.begin(cfg_host, SERVER_PORT, "/ws");
+    websocket_begun = true;
+    xSemaphoreGive(ws_mutex);
 }
 
 static bool ws_send_txt(const char* s) {
@@ -414,9 +868,18 @@ static bool ws_send_txt(const char* s) {
 
 static bool ws_send_bin(const uint8_t* p, size_t n) {
     bool ok = false;
+    bool connected = false;
     xSemaphoreTake(ws_mutex, portMAX_DELAY);
-    if (ws_connected.load()) ok = webSocket.sendBIN(p, n);
+    connected = ws_connected.load();
+    if (connected) ok = webSocket.sendBIN(p, n);
     xSemaphoreGive(ws_mutex);
+    if (!ok) {
+        Serial.printf("二进制发送失败 长度=%u 连接标记=%s 内部空闲=%u 内部最大块=%u\n",
+                      (unsigned)n,
+                      connected ? "是" : "否",
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
     return ok;
 }
 
@@ -431,6 +894,7 @@ static bool ws_send_ctrl(const char* type, uint32_t id) {
 // ============================================================
 static void task_button(void *pvParameters) {
     pinMode(BUTTON_PIN, INPUT_PULLDOWN);
+    prov_button_task_ready = true;
     bool raw_last = digitalRead(BUTTON_PIN);
     bool stable = raw_last;
     uint32_t changed_at = millis();
@@ -443,6 +907,7 @@ static void task_button(void *pvParameters) {
             if (stable == HIGH) { Serial.println("按钮按下"); post_event(EVT_BTN_DOWN); }
             else                { Serial.println("按钮松开"); post_event(EVT_BTN_UP); }
         }
+        prov_button_poll();
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_MS));
     }
 }
@@ -477,7 +942,7 @@ static void AudioTask(void *pvParameters) {
             }
             held = false;
         } else if (rec && n > 0) {
-            discarded_chunks++;
+            discarded_chunks.fetch_add(1);
         }
     }
 }
@@ -602,7 +1067,7 @@ static void PlayerTask(void *pvParameters) {
                 vTaskDelay(pdMS_TO_TICKS(1));  // I2S 这次没吃下，留着下次写，不丢
             } else {
                 pending_off += w;
-                play_written_bytes += (uint32_t)w;
+                play_written_bytes.fetch_add((uint32_t)w);
             }
             tail_timing = false;
             continue;
@@ -644,6 +1109,7 @@ struct Ctrl {
 
 static void start_recording(Ctrl& c) {
     session_id++;
+    discard_reply_until_record = false;
     upload_abort = false;
     upload_stop = false;
     reply_started = false;
@@ -651,7 +1117,7 @@ static void start_recording(Ctrl& c) {
     reply_drained = false;
     reply_play = false;
     expect_resume = false;
-    play_flush_req++;
+    play_flush_req.fetch_add(1);
     discarded_chunks = 0;
     play_dropped_bytes = 0;
     set_hint("");
@@ -659,7 +1125,21 @@ static void start_recording(Ctrl& c) {
 
     uint32_t s = session_id.load();
     upload_sent_audio = false;
-    xQueueSend(upload_cmd_q, &s, 0);
+    if (!upload_task_ok.load()) {
+        Serial.println("UploadTask 未创建，无法录音上传");
+        set_hint("上传任务失败");
+        voice_state = VOICE_IDLE;
+        post_event(EVT_UPLOAD_FAILED);
+        return;
+    }
+    // 上传任务可能还在收尾旧会话，短等而不是 timeout=0 直接丢掉命令
+    if (xQueueSend(upload_cmd_q, &s, pdMS_TO_TICKS(100)) != pdTRUE) {
+        Serial.println("上传命令队列满，本轮录音取消");
+        set_hint("上传繁忙");
+        voice_state = VOICE_IDLE;
+        post_event(EVT_UPLOAD_FAILED);
+        return;
+    }
     capture_enabled = true;
     c.record_start = millis();
     c.pending_down = c.pending_up = false;
@@ -677,6 +1157,13 @@ static void stop_recording(Ctrl& c) {
 }
 
 static void enter_playing(Ctrl& c) {
+    if (discard_reply_until_record.load()) {
+        reply_started = false;
+        reply_play = false;
+        player_off();
+        Serial.println("配网打断后的旧回答，不进入播放");
+        return;
+    }
     player_on();
     reply_play = true;
     expect_resume = false;
@@ -695,9 +1182,12 @@ static void back_to_idle(Ctrl& c, const char* why) {
     capture_enabled = false;
     upload_abort = true;
     reply_started = false;
+    reply_end_seen = false;
+    reply_drained = false;
+    reply_is_opus = false;
     reply_play = false;
     expect_resume = false;
-    play_flush_req++;
+    play_flush_req.fetch_add(1);
     player_off();
     voice_state = VOICE_IDLE;
     Serial.printf("回到空闲状态（%s）丢块=%u 播放丢字节=%u\n", why,
@@ -714,8 +1204,11 @@ static void barge_in_to_record(Ctrl& c) {
     upload_abort = true;
     reply_started = false;
     reply_end_seen = false;
+    reply_drained = false;
+    reply_is_opus = false;
     reply_play = false;
-    play_flush_req++;
+    expect_resume = false;
+    play_flush_req.fetch_add(1);
     player_off();
     start_recording(c);
 }
@@ -820,6 +1313,37 @@ static void task_voice(void *pvParameters) {
     for (;;) {
         Event e;
         bool got = (xQueueReceive(event_q, &e, pdMS_TO_TICKS(DISPLAY_PERIOD_MS)) == pdTRUE);
+
+        // 配网键打断是业务最高优先：先于录音键和当前状态处理。
+        if (take_prov_short_press()) {
+            Serial.println("配网键：打断当前流程，进入配网");
+            discard_reply_until_record = true;
+            uint32_t old_sid = session_id.load();
+            session_id.fetch_add(1);  // 让上传任务把这一轮当成旧会话，中止时不要补发 audio_end
+            // cancel 必须带旧会话 id；先 ++ 再 cancel 会把新 id 发给服务器
+            ws_send_ctrl("cancel", old_sid);
+            back_to_idle(c, "进入配网");
+            prov_active = true;
+            if (websocket_started.load() && ws_mutex != NULL) {
+                xSemaphoreTake(ws_mutex, portMAX_DELAY);
+                webSocket.disconnect();
+                xSemaphoreGive(ws_mutex);
+            }
+            WiFi.disconnect(false);
+            run_provisioning();
+            WiFi.mode(WIFI_STA);
+            WiFi.setSleep(false);
+            if (cfg_ssid[0] != '\0') WiFi.begin(cfg_ssid, cfg_pass);
+            websocket_restart_with_saved_host();
+            if (event_q) {
+                Event drop;
+                while (xQueueReceive(event_q, &drop, 0) == pdTRUE) {}
+            }
+            drawn = false;
+            prov_short_press = false;
+            continue;
+        }
+
         uint32_t now = millis();
         VoiceState st = voice_state.load();
 
@@ -842,7 +1366,7 @@ static void task_voice(void *pvParameters) {
                     expect_resume = true;
                     reply_play = false;
                     player_off();
-                    play_flush_req++;
+                    play_flush_req.fetch_add(1);
                     voice_state = VOICE_PROCESSING; // 用“等我想想”承接续传
                     set_hint("重连中");
                     Serial.println("断线：等待续传");
@@ -914,7 +1438,12 @@ static void task_voice(void *pvParameters) {
             // 处理中只响应新的按下事件（上面的 EVT_BTN_DOWN）。
             // 不要每轮看按键电平：断线等续传时也停在处理中，按键还按着就会发 cancel，把待续传的回答丢掉。
             if (reply_started.load()) {
-                enter_playing(c);
+                if (discard_reply_until_record.load()) {
+                    reply_started = false;
+                    back_to_idle(c, "配网打断后的旧回答");
+                } else {
+                    enter_playing(c);
+                }
             } else if (c.upload_done && !upload_sent_audio.load()) {
                 // 空录音结束，服务端会忽略且不回复，不要停在“等我想想”
                 back_to_idle(c, "没有录到声音");
@@ -939,14 +1468,23 @@ static void task_voice(void *pvParameters) {
         }
         st = voice_state.load();
 
-        if (WiFi.status() == WL_CONNECTED) snprintf(line1, sizeof(line1), "WiFi OK %ddBm", (int)WiFi.RSSI());
-        else                               snprintf(line1, sizeof(line1), "WiFi OFF");
+        snprintf(line1, sizeof(line1), "%s   %s",
+                 (WiFi.status() == WL_CONNECTED) ? "WiFi OK" : "WiFi OFF",
+                 ws_connected.load() ? "WS OK" : "WS OFF");
 
         int x = 0;
         switch (st) {
         case VOICE_IDLE:
-            if (status_hint[0]) snprintf(line2, sizeof(line2), "%s", status_hint);
-            else snprintf(line2, sizeof(line2), "按下开关跟我聊天吧");
+            // 没连上路由器时，空闲提示改成重连；路由器在、WebSocket 不在时，提示等 WS。
+            if (WiFi.status() != WL_CONNECTED) {
+                snprintf(line2, sizeof(line2), "WiFi重连中");
+            } else if (!ws_connected.load()) {
+                snprintf(line2, sizeof(line2), "等待ws连接");
+            } else if (status_hint[0]) {
+                snprintf(line2, sizeof(line2), "%s", status_hint);
+            } else {
+                snprintf(line2, sizeof(line2), "按下开关跟我聊天吧");
+            }
             break;
         case VOICE_RECORDING:
             snprintf(line2, sizeof(line2), "录音中");
@@ -1024,7 +1562,23 @@ static bool rtos_objects_create() {
     upload_cmd_q = xQueueCreate(2, sizeof(uint32_t));
     ws_mutex = xSemaphoreCreateMutex();
     text_mutex = xSemaphoreCreateMutex();
-    play_stream = xStreamBufferCreate(PLAY_STREAM_BYTES, 1);
+    // 有 PSRAM：播放缓冲 64KB 放 PSRAM。没有：用 48KB 内部内存（约 1.5 秒），对齐后端 1.5 秒提前量。24KB 只有约 0.75 秒，提前发来的音频会被丢掉。
+    play_stream_bytes = PLAY_STREAM_BYTES_IRAM;
+#if defined(BOARD_HAS_PSRAM) || defined(CONFIG_SPIRAM)
+    if (psramFound()) play_stream_bytes = PLAY_STREAM_BYTES_PSRAM;
+#endif
+    play_stream = NULL;
+#if defined(BOARD_HAS_PSRAM) || defined(CONFIG_SPIRAM)
+    if (psramFound()) {
+        play_stream = xStreamBufferCreateWithCaps(play_stream_bytes, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    }
+#endif
+    if (play_stream == NULL) {
+        play_stream = xStreamBufferCreate(play_stream_bytes, 1);
+    }
+    Serial.printf("播放缓冲=%u PSRAM流=%s\n",
+                  (unsigned)play_stream_bytes,
+                  (play_stream_bytes == PLAY_STREAM_BYTES_PSRAM) ? "yes" : "no");
     if (!event_q || !free_q || !filled_q || !upload_cmd_q || !ws_mutex || !text_mutex || !play_stream) {
         Serial.println("FreeRTOS对象创建失败");
         return false;
@@ -1035,25 +1589,43 @@ static bool rtos_objects_create() {
     return true;
 }
 
-static void create_task(TaskFunction_t fn, const char* name, uint32_t stack, UBaseType_t prio) {
-    if (xTaskCreate(fn, name, stack, NULL, prio, NULL) != pdPASS) {
-        Serial.printf("任务创建失败: %s\n", name);
+
+static bool create_task(TaskFunction_t fn, const char* name, uint32_t stack, UBaseType_t prio) {
+    BaseType_t ok = xTaskCreate(fn, name, stack, NULL, prio, NULL);
+    if (ok != pdPASS) {
+        Serial.printf("任务创建失败: %s 栈=%u 内部空闲=%u 最大块=%u\n",
+                      name, (unsigned)stack,
+                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                      (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        return false;
     }
+    return true;
 }
 
 static void FreertosTaskCreate() {
+    // UploadTask 提前建，栈仍是 8KB。提前建是为了先拿到一块连续内部内存。
     create_task(WiFiTask,    "WiFiTask",    3072, 2);
     create_task(task_button, "button_task", 3072, 3);
+    upload_task_ok = create_task(UploadTask,  "UploadTask",  8192, 4);
+    create_task(PlayerTask,  "PlayerTask",  4096, 5);
     create_task(task_voice,  "voice_task",  8192, 4);
     create_task(AudioTask,   "AudioTask",   8192, 5);
-    create_task(UploadTask,  "UploadTask",  8192, 4);
-    create_task(PlayerTask,  "PlayerTask",  4096, 5);
+    if (!upload_task_ok.load()) {
+        Serial.println("警告：UploadTask 未就绪，录音无法上传");
+    }
 }
 
 void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("ESP32-S3 AI语音助手 v2 启动");
+    Serial.printf("loop栈=%u 内部空闲=%u 内部最大块=%u PSRAM空闲=%u PSRAM检测到=%s\n",
+                  (unsigned)getArduinoLoopTaskStackSize(),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                  psramFound() ? "yes" : "no");
+    ensure_opus_decoder();
     if (!rtos_objects_create()) { while (1) delay(1000); }
     player_init();
     audio_init();
@@ -1064,8 +1636,12 @@ void setup() {
 }
 
 void loop() {
-    xSemaphoreTake(ws_mutex, portMAX_DELAY);
-    webSocket.loop();
-    xSemaphoreGive(ws_mutex);
+    // WiFi 没拿到 IP 之前不要去连 WebSocket，否则库会把失败的尝试也报成「WebSocket断开」。
+    if (!prov_active.load() && WiFi.status() == WL_CONNECTED) {
+        websocket_ensure_begun();
+        xSemaphoreTake(ws_mutex, portMAX_DELAY);
+        webSocket.loop();
+        xSemaphoreGive(ws_mutex);
+    }
     vTaskDelay(1);
 }

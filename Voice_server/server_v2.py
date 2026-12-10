@@ -2,7 +2,7 @@
 ESP32-S3 AI 语音助手 —— 后端 v2
 
 相对原版的关键修正（对应 review_10.md）：
-1. 上下行统一 JSON 控制帧；二进制仍为 PCM
+1. 上下行统一 JSON 控制帧；上行二进制仍为 PCM，下行播放为裸 Opus（一包一帧）
 2. 忙/失败立刻回 busy/error，不再静默拒收
 3. ASR/AI 文本在 TTS 完成前就下发，缩短“等我想想”
 4. 带 request id；支持 cancel 打断
@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 import re
 import tempfile
 import threading
@@ -21,6 +22,7 @@ import time
 import wave
 
 import numpy as np
+from ctypes import CDLL, POINTER, byref, c_char_p, c_int, c_int16, c_int32, c_void_p, create_string_buffer
 from typing import Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -63,10 +65,26 @@ PENDING_META_FILE = os.path.join(BASE_DIR, "pending_response.json")
 PENDING_PCM_FILE = os.path.join(BASE_DIR, "pending_response.pcm")
 
 BYTES_PER_SECOND = 16000 * 2
-CHUNK_SIZE = 1024
+# 下行 Opus：20ms @ 16kHz 单声道 s16 = 320 采样 = 640 字节 PCM
+OPUS_PCM_FRAME_BYTES = 640
+OPUS_FRAME_SAMPLES = 320
+OPUS_SAMPLE_RATE = 16000
+OPUS_CHANNELS = 1
+OPUS_APPLICATION_VOIP = 2048
+OPUS_SET_BITRATE_REQUEST = 4002
+OPUS_BITRATE = 24000
+OPUS_OK = 0
 CHECKPOINT_CHUNKS = 16
-# 先多发约 0.8 秒，让设备播放缓冲里留一段余量。设备缓冲约 2 秒，不会撑满。
-PLAY_LEAD_SECONDS = 0.8
+# 先多发约 1.5 秒，让设备播放缓冲里留一段余量。设备缓冲约 2 秒，不会撑满。
+# 这是发送端提前量，不推迟设备开播；设备仍是攒够约 0.25 秒就出声。
+# 发送节奏仍按 PCM 时长（已编码 PCM 字节 / 32000），不按压缩后字节数。
+PLAY_LEAD_SECONDS = 1.5
+# 设备最长按住约 30 秒；服务端再留 2 秒余量，防止异常客户端把内存撑爆
+MAX_UPLOAD_PCM_BYTES = 32 * BYTES_PER_SECOND
+# 发送时每次最多读这么多 PCM 再编码，避免长回答一次性读进内存
+OPUS_SEND_READ_BYTES = OPUS_PCM_FRAME_BYTES * 10
+# 提前识别：缓冲每多这么多字节才再拷贝快照，避免每个小包都 bytes(audio_buffer)
+PREFIX_ASR_MIN_NEW_BYTES = BYTES_PER_SECOND // 2  # 0.5 秒
 
 current_websocket: Optional[WebSocket] = None
 connection_event = asyncio.Event()
@@ -85,6 +103,24 @@ MAX_HISTORY_ROUNDS = 5
 MAX_HISTORY_MESSAGES = MAX_HISTORY_ROUNDS * 2
 conversation_history: list[ChatCompletionMessageParam] = []
 conversation_summary = ""
+history_lock = threading.Lock()
+# 打断时加一。旧的合成/发送看到代数变了就停，不再把旧回答发给设备。
+reply_generation = 0
+_detached_producers: set[asyncio.Task] = set()
+
+
+class DialogTurn:
+    """一轮对话在历史里的位置。打断播放时也把已经生成的回答留在这里。"""
+
+    def __init__(self, gen: int) -> None:
+        self.gen = gen
+        self.user_index: Optional[int] = None
+        self.ai_index: Optional[int] = None
+        self.ai_text = ""
+        self.interrupted = False
+
+
+active_turn: Optional[DialogTurn] = None
 
 EDGE_TTS_VOICE = "zh-CN-XiaoxiaoNeural"
 EDGE_TTS_TIMEOUT = 8.0
@@ -96,6 +132,72 @@ def ctrl(msg_type: str, **kwargs: Any) -> str:
     body = {"type": msg_type}
     body.update(kwargs)
     return json.dumps(body, ensure_ascii=False)
+
+
+class OpusDownlinkEncoder:
+    """用系统 libopus 把 20ms PCM 编成裸 Opus 包。失败时抛错，不静默改格式。"""
+
+    def __init__(self) -> None:
+        lib = None
+        last_err = None
+        candidates = ["libopus.so.0", "libopus.so", "opus.dll", "libopus-0.dll", "libopus.dll"]
+        # Windows 的 PyAV 会把 libopus 放在 av.libs，文件名带哈希。
+        here = Path(__file__).resolve().parent
+        for folder in (here / "venv" / "Lib" / "site-packages" / "av.libs", here):
+            if folder.is_dir():
+                candidates.extend(str(p) for p in sorted(folder.glob("libopus*.dll")))
+                candidates.extend(str(p) for p in sorted(folder.glob("*opus*.dll")))
+        for name in candidates:
+            try:
+                lib = CDLL(name)
+                break
+            except OSError as e:
+                last_err = e
+        if lib is None:
+            raise RuntimeError(f"无法加载 libopus: {last_err}") from last_err
+
+        lib.opus_encoder_create.argtypes = [c_int32, c_int, c_int, POINTER(c_int)]
+        lib.opus_encoder_create.restype = c_void_p
+        lib.opus_encode.argtypes = [c_void_p, POINTER(c_int16), c_int, c_char_p, c_int32]
+        lib.opus_encode.restype = c_int32
+        lib.opus_encoder_destroy.argtypes = [c_void_p]
+        lib.opus_encoder_destroy.restype = None
+        # Windows 64 位上，没写 argtypes 时 ctypes 把参数当成 32 位 int。
+        # 编码器指针是 64 位，会报 argument 1: OverflowError: int too long to convert。
+        lib.opus_encoder_ctl.argtypes = [c_void_p, c_int, c_int32]
+        lib.opus_encoder_ctl.restype = c_int
+
+        err = c_int(0)
+        enc = lib.opus_encoder_create(
+            OPUS_SAMPLE_RATE, OPUS_CHANNELS, OPUS_APPLICATION_VOIP, byref(err)
+        )
+        if not enc or err.value != OPUS_OK:
+            raise RuntimeError(f"opus_encoder_create 失败: err={err.value}")
+        rc = lib.opus_encoder_ctl(enc, OPUS_SET_BITRATE_REQUEST, c_int(OPUS_BITRATE))
+        if rc != OPUS_OK:
+            lib.opus_encoder_destroy(enc)
+            raise RuntimeError(f"opus_encoder_ctl(BITRATE) 失败: rc={rc}")
+
+        self._lib = lib
+        self._enc = enc
+        self._out = create_string_buffer(400)
+
+    def encode_frame(self, pcm_frame: bytes) -> bytes:
+        if len(pcm_frame) != OPUS_PCM_FRAME_BYTES:
+            raise ValueError(f"Opus 帧必须是 {OPUS_PCM_FRAME_BYTES} 字节 PCM，收到 {len(pcm_frame)}")
+        samples = (c_int16 * OPUS_FRAME_SAMPLES).from_buffer_copy(pcm_frame)
+        n = self._lib.opus_encode(
+            self._enc, samples, OPUS_FRAME_SAMPLES, self._out, c_int32(len(self._out))
+        )
+        if n < 0:
+            raise RuntimeError(f"opus_encode 失败: {n}")
+        return self._out.raw[:n]
+
+    def close(self) -> None:
+        if getattr(self, "_enc", None):
+            self._lib.opus_encoder_destroy(self._enc)
+            self._enc = None
+
 
 
 async def send_json(ws: Optional[WebSocket], msg_type: str, **kwargs: Any) -> bool:
@@ -234,13 +336,61 @@ def clean_ai_text(text: str) -> str:
     return text.replace("\r", "").replace("\n", "").replace("  ", " ").strip()
 
 
+def _shift_turn_indexes_after_cut(cut: int) -> None:
+    turn = active_turn
+    if turn is None:
+        return
+    if turn.user_index is not None:
+        turn.user_index = None if turn.user_index < cut else turn.user_index - cut
+    if turn.ai_index is not None:
+        turn.ai_index = None if turn.ai_index < cut else turn.ai_index - cut
+
+
+def commit_turn_assistant(turn: Optional[DialogTurn]) -> None:
+    """把这一轮已经生成的回答写进对话历史。播放被打断也保留，下一句还能接着知道刚才讲了什么。"""
+    if turn is None:
+        return
+    ai_text = clean_ai_text(turn.ai_text)
+    if not ai_text or turn.user_index is None:
+        return
+    stored = ai_text
+    if turn.interrupted and "（这段播放时被打断了）" not in stored:
+        stored = stored + "（这段播放时被打断了）"
+    with history_lock:
+        if turn.ai_index is not None and 0 <= turn.ai_index < len(conversation_history):
+            old = conversation_history[turn.ai_index]
+            if old.get("role") == "assistant":
+                old_content = str(old.get("content") or "")
+                # 后台还在生成时，只在新文本更长时替换，避免用半截盖掉全文
+                if len(clean_ai_text(stored)) >= len(clean_ai_text(old_content.replace("（这段播放时被打断了）", ""))):
+                    conversation_history[turn.ai_index] = ChatCompletionAssistantMessageParam(
+                        role="assistant", content=stored
+                    )
+                return
+        insert_at = turn.user_index + 1
+        if insert_at > len(conversation_history):
+            insert_at = len(conversation_history)
+        conversation_history.insert(
+            insert_at,
+            ChatCompletionAssistantMessageParam(role="assistant", content=stored),
+        )
+        turn.ai_index = insert_at
+        # 插在中间时，后面那一轮记下的位置要往后挪
+        other = active_turn
+        if other is not None and other is not turn:
+            if other.user_index is not None and other.user_index >= insert_at:
+                other.user_index += 1
+            if other.ai_index is not None and other.ai_index >= insert_at:
+                other.ai_index += 1
+
+
 def summarize_conversation_history() -> bool:
     """历史超过 5 轮时，把更早的内容收成长期摘要。"""
     global conversation_history, conversation_summary
     if len(conversation_history) <= MAX_HISTORY_MESSAGES:
         return False
-    old = conversation_history[:-MAX_HISTORY_MESSAGES]
-    keep = conversation_history[-MAX_HISTORY_MESSAGES:]
+    old_count = len(conversation_history) - MAX_HISTORY_MESSAGES
+    old = list(conversation_history[:old_count])
     blob = []
     for m in old:
         role = m.get("role", "")
@@ -267,18 +417,28 @@ def summarize_conversation_history() -> bool:
                 if conversation_summary
                 else summary
             )
-        conversation_history = keep
+        with history_lock:
+            # 摘要期间如果又追加了新对话，只删掉当初拿去摘要的前缀，不把新内容一起丢掉
+            if len(conversation_history) >= old_count and conversation_history[:old_count] == old:
+                conversation_history = conversation_history[old_count:]
+                _shift_turn_indexes_after_cut(old_count)
         return True
     except Exception as e:
         print("摘要失败，保留原历史:", e)
         return False
 
 
-def iter_ai_deltas(user_text: str):
-    global conversation_history
-    conversation_history.append(
-        ChatCompletionUserMessageParam(role="user", content=user_text)
-    )
+def iter_ai_deltas(user_text: str, turn: DialogTurn):
+    global conversation_history, active_turn
+    # 上一轮如果被打断、回答还没写进历史，先补上，再记这一轮的问题。
+    if active_turn is not None and active_turn is not turn:
+        commit_turn_assistant(active_turn)
+    with history_lock:
+        conversation_history.append(
+            ChatCompletionUserMessageParam(role="user", content=user_text)
+        )
+        turn.user_index = len(conversation_history) - 1
+    active_turn = turn
     system_content = (
         "你是小满，妹妹的语音小伙伴。"
         "你性格软、耐心、爱听她说话，会陪她聊天，也会陪她玩。"
@@ -291,6 +451,8 @@ def iter_ai_deltas(user_text: str):
         "后面可以继续说，整段控制在四百个字左右，讲故事时也可以到四百字。"
         "她是对着设备说话的，可能有口音，按意思理解，不要纠正她的口音。"
         "有人问你叫什么，就说你叫小满。"
+        "如果她在播放中途打断，接着说换一个，你仍然记得刚才讲到的内容。"
+        "按她的新要求换一个，不要当作刚才那段没有发生过。"
     )
     if conversation_summary:
         system_content += (
@@ -316,27 +478,20 @@ def iter_ai_deltas(user_text: str):
             delta = getattr(choices[0].delta, "content", None) or ""
             if delta:
                 parts.append(delta)
+                turn.ai_text = "".join(parts)
                 yield delta
         ai_text = clean_ai_text("".join(parts))
         if not ai_text:
-            if conversation_history and conversation_history[-1].get("role") == "user":
-                conversation_history.pop()
             yield "抱歉，我这会儿没想好，你再说一次好吗？"
             return
-        conversation_history.append(
-            ChatCompletionAssistantMessageParam(role="assistant", content=ai_text)
-        )
+        turn.ai_text = ai_text
+        commit_turn_assistant(turn)
     except Exception as e:
         print("ask_ai 失败:", e)
         if parts:
-            ai_text = clean_ai_text("".join(parts))
-            if ai_text:
-                conversation_history.append(
-                    ChatCompletionAssistantMessageParam(role="assistant", content=ai_text)
-                )
+            turn.ai_text = clean_ai_text("".join(parts))
+            commit_turn_assistant(turn)
             return
-        if conversation_history and conversation_history[-1].get("role") == "user":
-            conversation_history.pop()
         yield "抱歉，我这边出了点问题，稍后再试一下。"
 
 
@@ -687,6 +842,7 @@ async def create_pending_response(
         return False
 
     pending_response = {
+        "generation": reply_generation,
         "request_id": request_id,
         "asr_text": asr_text,
         "ai_text": ai_text,
@@ -738,7 +894,11 @@ def mark_pending_pcm_complete(resp: dict[str, Any]) -> None:
 
 def pending_still_current(resp: Optional[dict[str, Any]]) -> bool:
     """发送过程中，cancel 可能把全局 pending 清掉或换成新的一条。"""
-    return resp is not None and pending_response is resp and not cancel_event.is_set()
+    if resp is None or pending_response is not resp or cancel_event.is_set():
+        return False
+    if int(resp.get("generation", reply_generation)) != reply_generation:
+        return False
+    return True
 
 
 async def send_pending_response(websocket: WebSocket) -> str:
@@ -769,87 +929,133 @@ async def send_pending_response(websocket: WebSocket) -> str:
 
     # 关键：即使续传时 audio_started 曾为 True，本连接也必须再发一次
     # 由 prepare_resume_for_new_socket() 把 audio_started 置回 False
+    # 下行改为裸 Opus；audio_start 带 codec=opus，设备据此解码。pcm_offset 仍是 PCM 字节。
+    # 先把续传起点对齐到 20ms 帧，再告诉设备，避免设备以为从半帧开始。
+    offset = int(resp.get("pcm_offset", 0))
+    offset -= offset % OPUS_PCM_FRAME_BYTES
+    if pending_response is resp:
+        resp["pcm_offset"] = offset
+
     if not resp["audio_started"]:
-        await websocket.send_text(ctrl("audio_start", id=rid, pcm_offset=int(resp.get("pcm_offset", 0))))
+        await websocket.send_text(
+            ctrl(
+                "audio_start",
+                id=rid,
+                pcm_offset=offset,
+                codec="opus",
+            )
+        )
         if not pending_still_current(resp):
             return "cancelled" if pending_response is None or pending_response is resp else "replaced"
         resp["audio_started"] = True
         save_pending_response()
-        print(">>> 已发送 audio_start id=", rid)
+        print(">>> 已发送 audio_start id=", rid, "codec=opus")
 
     cues_sent = 0
-    offset = int(resp["pcm_offset"])
+
+    try:
+        encoder = OpusDownlinkEncoder()
+    except Exception as e:
+        print(">>> Opus 编码器创建失败，不能改发乱格式:", type(e).__name__, e)
+        raise
+
     loop = asyncio.get_running_loop()
     start_time = loop.time()
     sent_this = 0
-    chunk_count = 0
+    packet_count = 0
     global pcm_progress
     if pcm_progress is None:
         pcm_progress = asyncio.Event()
 
-    while True:
-        if current_websocket is not websocket:
-            raise ConnectionError("WebSocket 已被新连接接管")
-        if not pending_still_current(resp):
-            print(">>> 发送被 cancel 打断")
-            return "cancelled" if pending_response is None or pending_response is resp else "replaced"
+    try:
+        while True:
+            if current_websocket is not websocket:
+                raise ConnectionError("WebSocket 已被新连接接管")
+            if not pending_still_current(resp):
+                print(">>> 发送被 cancel 打断")
+                return "cancelled" if pending_response is None or pending_response is resp else "replaced"
 
-        cues = list(resp.get("sub_cues") or [])
-        while cues_sent < len(cues):
-            cue = cues[cues_sent]
-            await websocket.send_text(
-                ctrl("sub_cue", id=rid, pcm=int(cue.get("pcm", 0)), off=int(cue.get("off", 0)))
-            )
-            cues_sent += 1
+            cues = list(resp.get("sub_cues") or [])
+            while cues_sent < len(cues):
+                cue = cues[cues_sent]
+                await websocket.send_text(
+                    ctrl("sub_cue", id=rid, pcm=int(cue.get("pcm", 0)), off=int(cue.get("off", 0)))
+                )
+                cues_sent += 1
 
-        with pcm_file_lock:
-            total_size = int(resp.get("total_size", 0))
-            complete = bool(resp.get("pcm_complete", True))
-            pcm = b""
-            if offset < total_size and os.path.exists(PENDING_PCM_FILE):
-                with open(PENDING_PCM_FILE, "rb") as f:
-                    f.seek(offset)
-                    pcm = f.read(total_size - offset)
+            with pcm_file_lock:
+                total_size = int(resp.get("total_size", 0))
+                complete = bool(resp.get("pcm_complete", True))
+                pcm = b""
+                if offset < total_size and os.path.exists(PENDING_PCM_FILE):
+                    with open(PENDING_PCM_FILE, "rb") as f:
+                        f.seek(offset)
+                        # 按块读，长回答不要一次把剩余 PCM 全读进内存
+                        want = min(OPUS_SEND_READ_BYTES, total_size - offset)
+                        # 未结束时尽量读整帧，避免反复留下半帧空转
+                        if not complete:
+                            want -= want % OPUS_PCM_FRAME_BYTES
+                            if want < OPUS_PCM_FRAME_BYTES and total_size - offset >= OPUS_PCM_FRAME_BYTES:
+                                want = OPUS_PCM_FRAME_BYTES
+                        if want > 0:
+                            pcm = f.read(want)
 
-        if pcm:
-            cursor = 0
-            while cursor < len(pcm):
-                if current_websocket is not websocket:
-                    raise ConnectionError("WebSocket 已被新连接接管")
-                if not pending_still_current(resp):
-                    print(">>> 发送被 cancel 打断")
-                    return "cancelled" if pending_response is None or pending_response is resp else "replaced"
-                chunk = pcm[cursor:cursor + CHUNK_SIZE]
-                if not chunk:
-                    break
-                await websocket.send_bytes(chunk)
-                cursor += len(chunk)
-                offset += len(chunk)
-                sent_this += len(chunk)
-                chunk_count += 1
-                if pending_response is resp:
-                    resp["pcm_offset"] = offset
-                    if chunk_count % CHECKPOINT_CHUNKS == 0:
-                        save_pending_response()
-                # 目标：已发送时长 = 经过时间 + PLAY_LEAD_SECONDS
-                wait_time = start_time + sent_this / BYTES_PER_SECOND - PLAY_LEAD_SECONDS - loop.time()
-                if wait_time > 0:
-                    await asyncio.sleep(wait_time)
-            continue
+            if pcm:
+                cursor = 0
+                while True:
+                    if current_websocket is not websocket:
+                        raise ConnectionError("WebSocket 已被新连接接管")
+                    if not pending_still_current(resp):
+                        print(">>> 发送被 cancel 打断")
+                        return "cancelled" if pending_response is None or pending_response is resp else "replaced"
 
-        if complete and offset >= total_size:
-            break
+                    remaining = len(pcm) - cursor
+                    if remaining >= OPUS_PCM_FRAME_BYTES:
+                        frame = pcm[cursor:cursor + OPUS_PCM_FRAME_BYTES]
+                        cursor += OPUS_PCM_FRAME_BYTES
+                        advance = OPUS_PCM_FRAME_BYTES
+                    elif complete and remaining > 0:
+                        # 最后一帧不足 640：用 0 补齐再编码
+                        frame = pcm[cursor:] + (b'\x00' * (OPUS_PCM_FRAME_BYTES - remaining))
+                        cursor += remaining
+                        advance = remaining
+                    else:
+                        # 还没 complete，等后续句子把这一帧凑满
+                        break
 
-        pcm_progress.clear()
-        with pcm_file_lock:
-            grew = int(resp.get("total_size", 0)) > offset
-            complete = bool(resp.get("pcm_complete", True))
-        if grew or complete:
-            continue
-        try:
-            await asyncio.wait_for(pcm_progress.wait(), timeout=0.2)
-        except asyncio.TimeoutError:
-            pass
+                    packet = encoder.encode_frame(frame)
+                    await websocket.send_bytes(packet)
+                    offset += advance
+                    sent_this += advance
+                    packet_count += 1
+                    if pending_response is resp:
+                        # 只更新内存里的偏移。每 0.5 秒把 json 落盘并 fsync，会卡住事件循环，长回答就会顿一下。
+                        resp["pcm_offset"] = offset
+                    # 目标：已发送时长 = 经过时间 + PLAY_LEAD_SECONDS（按 PCM 时长，不按压缩字节）
+                    wait_time = start_time + sent_this / BYTES_PER_SECOND - PLAY_LEAD_SECONDS - loop.time()
+                    if wait_time > 0:
+                        await asyncio.sleep(wait_time)
+                # 不足一帧且后面还可能有音频时，不要立刻重读同一段，否则会空转卡住事件循环。
+
+            if complete and offset >= total_size:
+                break
+
+            pcm_progress.clear()
+            with pcm_file_lock:
+                available = int(resp.get("total_size", 0)) - offset
+                complete = bool(resp.get("pcm_complete", True))
+            # 只有攒够一整帧，或已经结束且还有尾巴，才马上再编。
+            # 不足一帧又没结束时要等，否则会空转。
+            if available >= OPUS_PCM_FRAME_BYTES or (complete and available > 0):
+                continue
+            if complete and available <= 0:
+                break
+            try:
+                await asyncio.wait_for(pcm_progress.wait(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        encoder.close()
 
     if not pending_still_current(resp):
         return "cancelled" if pending_response is None or pending_response is resp else "replaced"
@@ -860,7 +1066,7 @@ async def send_pending_response(websocket: WebSocket) -> str:
             return "cancelled" if pending_response is None or pending_response is resp else "replaced"
         resp["audio_end_sent"] = True
         save_pending_response()
-        print(">>> 已发送 audio_end id=", rid)
+        print(">>> 已发送 audio_end id=", rid, "opus_packets=", packet_count)
     return "done"
 
 
@@ -900,8 +1106,10 @@ async def unregister_websocket(websocket: WebSocket) -> None:
 
 async def response_worker() -> None:
     print("回复发送后台任务启动")
+    send_fail_streak = 0
     while True:
         await response_event.wait()
+        send_fail_streak = 0
         while pending_response is not None:
             if cancel_event.is_set():
                 print(">>> cancel：丢弃 pending")
@@ -916,6 +1124,7 @@ async def response_worker() -> None:
             sending = pending_response
             try:
                 result = await send_pending_response(websocket)
+                send_fail_streak = 0
                 if result == "done":
                     if pending_response is sending:
                         delete_pending_response()
@@ -937,7 +1146,14 @@ async def response_worker() -> None:
                 continue
             except Exception as e:
                 # 逻辑错误不能把仍连着的设备当成断线，否则后面的回答发不出去
-                print("发送异常:", e)
+                send_fail_streak += 1
+                print("发送异常:", e, "连续失败=", send_fail_streak)
+                if send_fail_streak >= 3 and pending_response is sending:
+                    rid = int(sending.get("request_id", 0)) if sending else 0
+                    await send_json(websocket, "error", id=rid, msg="发送失败")
+                    delete_pending_response()
+                    send_fail_streak = 0
+                    break
                 await asyncio.sleep(0.2)
                 continue
         response_event.clear()
@@ -1059,17 +1275,19 @@ def finalize_live_asr(pcm_data: bytes) -> str:
 
 
 async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
+    my_gen = reply_generation
     async with processing_lock:
-        if pending_response is not None:
-            await send_json(
-                current_websocket,
-                "busy",
-                id=request_id,
-                msg="上一条回答还在发送",
-            )
+        if my_gen != reply_generation:
             return
+        if pending_response is not None:
+            # 新录音已经决定打断旧回答。这里不再回 busy，把旧的待发送音频丢掉。
+            delete_pending_response()
 
+        # 清掉上一轮 abandon 留下的 cancel。若清的同时新的 cancel 又来了，generation 会变，再把 flag 设回。
         cancel_event.clear()
+        if my_gen != reply_generation:
+            cancel_event.set()
+            return
         ws = current_websocket
         try:
             t0 = time.perf_counter()
@@ -1097,8 +1315,10 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
 
             async def emit_sentence(sentence: str) -> bool:
                 nonlocal resp, spoken_text, first_sentence_logged
+                if my_gen != reply_generation:
+                    return False
                 pcm_tts = await text_to_pcm(sentence)
-                if cancel_event.is_set():
+                if cancel_event.is_set() or my_gen != reply_generation:
                     return False
                 if not pcm_tts:
                     print("这一句合成失败:", sentence)
@@ -1112,7 +1332,8 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
                         spoken_text,
                         pcm_tts,
                         asr_sent=True,
-                        ai_sent=True,
+                        # False：让 response_worker 先发 ai 再 audio_start，避免设备先出声屏幕还是空的
+                        ai_sent=False,
                         pcm_complete=False,
                     )
                     if not ok:
@@ -1139,9 +1360,11 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
                 delta_q: asyncio.Queue = asyncio.Queue()
                 loop = asyncio.get_running_loop()
 
+                turn = DialogTurn(my_gen)
+
                 def produce() -> None:
                     try:
-                        for delta in iter_ai_deltas(user_text):
+                        for delta in iter_ai_deltas(user_text, turn):
                             loop.call_soon_threadsafe(delta_q.put_nowait, ("delta", delta))
                         loop.call_soon_threadsafe(delta_q.put_nowait, ("done", None))
                     except Exception as e:
@@ -1176,7 +1399,16 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
                             print("大模型流式失败:", val)
                             break
                 finally:
-                    await producer
+                    # 打断时不要在这里等大模型线程结束，否则下一条录音的 audio_start 会一直排着，
+                    # 或者被判成「上一次请求仍在处理」。
+                    if producer.done():
+                        try:
+                            await producer
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    else:
+                        _detached_producers.add(producer)
+                        producer.add_done_callback(_detached_producers.discard)
 
             if resp is not None and pending_response is resp:
                 mark_pending_pcm_complete(resp)
@@ -1187,7 +1419,8 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
             print(f"耗时 全部合成结束 从开始处理 {t_all - t0:.2f}s")
 
             if len(conversation_history) > MAX_HISTORY_MESSAGES:
-                await asyncio.to_thread(summarize_conversation_history)
+                # 摘要也要调大模型。放到后台，避免处理任务一直不结束，下一条录音被回 busy。
+                asyncio.create_task(asyncio.to_thread(summarize_conversation_history))
         except Exception as e:
             print("处理语音异常:", e)
             await send_json(
@@ -1205,26 +1438,28 @@ def alloc_request_id() -> int:
     return rid
 
 
-async def handle_cancel(request_id: Optional[int] = None) -> None:
-    global processing_task
-    print(">>> 收到 cancel", request_id)
+def abandon_current_reply(interrupted: bool = True) -> None:
+    """丢掉正在生成或正在发送的回答，但留下对话记忆。不等待大模型线程。"""
+    global reply_generation, processing_task
+    reply_generation += 1
     cancel_event.set()
-    if processing_task is not None and not processing_task.done():
-        processing_task.cancel()
-        try:
-            await processing_task
-        except asyncio.CancelledError:
-            pass
-        except Exception:
-            pass
+    turn = active_turn
+    if turn is not None and interrupted:
+        turn.interrupted = True
+    commit_turn_assistant(turn)
+    task = processing_task
+    processing_task = None
+    if task is not None and not task.done():
+        task.cancel()
     if pending_response is not None:
         delete_pending_response()
-    cancel_event.clear()
-    # 取消处理期间如果已经排上新的回复，不能把唤醒清掉，否则新回复发不出去
-    if pending_response is not None:
-        response_event.set()
-    else:
-        response_event.clear()
+    response_event.clear()
+    print(">>> 已放弃当前回答，对话记忆保留 generation=", reply_generation)
+
+
+async def handle_cancel(request_id: Optional[int] = None) -> None:
+    print(">>> 收到 cancel", request_id)
+    abandon_current_reply(interrupted=True)
     await send_json(current_websocket, "ack", id=request_id or 0, msg="cancelled")
 
 
@@ -1242,6 +1477,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     audio_buffer = bytearray()
     receiving_audio = False
     current_req_id = 0
+    last_prefix_asr_len = 0
 
     try:
         while True:
@@ -1272,33 +1508,21 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     await handle_cancel(req_id or current_req_id)
                     receiving_audio = False
                     audio_buffer.clear()
+                    last_prefix_asr_len = 0
                     live_asr.reset()
                     continue
 
                 if message_type == "audio_start":
-                    # 忙：明确告诉设备，不要静默
-                    if pending_response is not None:
-                        await send_json(
-                            websocket,
-                            "busy",
-                            id=req_id,
-                            msg="上一条回答还在发送",
-                        )
-                        receiving_audio = False
-                        audio_buffer.clear()
-                        continue
-                    if processing_task is not None and not processing_task.done():
-                        await send_json(
-                            websocket,
-                            "busy",
-                            id=req_id,
-                            msg="上一次请求仍在处理",
-                        )
-                        receiving_audio = False
-                        audio_buffer.clear()
-                        continue
+                    # 播放中打断后马上重新录音：不要回 busy 把屏幕停在「上一次请求仍在处理」。
+                    # 丢掉旧回答的音频，对话记忆留下，然后收下这次录音。
+                    if pending_response is not None or (
+                        processing_task is not None and not processing_task.done()
+                    ):
+                        print(">>> 新录音打断上一次回答")
+                        abandon_current_reply(interrupted=True)
 
                     audio_buffer.clear()
+                    last_prefix_asr_len = 0
                     live_asr.reset()
                     receiving_audio = True
                     current_req_id = req_id or alloc_request_id()
@@ -1323,14 +1547,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     if pending_response is not None or (
                         processing_task is not None and not processing_task.done()
                     ):
-                        await send_json(
-                            websocket,
-                            "busy",
-                            id=current_req_id,
-                            msg="服务器正忙",
-                        )
-                        audio_buffer.clear()
-                        continue
+                        print(">>> 录音结束时上一次回答还在，先放弃旧回答")
+                        abandon_current_reply(interrupted=True)
 
                     pcm_data = bytes(audio_buffer)
                     audio_buffer.clear()
@@ -1347,8 +1565,36 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if "bytes" in message:
                 if not receiving_audio:
                     continue
-                audio_buffer.extend(message["bytes"])
-                maybe_start_prefix_asr(bytes(audio_buffer))
+                chunk = message["bytes"]
+                if not chunk:
+                    continue
+                room = MAX_UPLOAD_PCM_BYTES - len(audio_buffer)
+                if room <= 0:
+                    print(">>> 录音缓冲已满，忽略后续 PCM bytes=", len(audio_buffer))
+                    continue
+                if len(chunk) > room:
+                    audio_buffer.extend(chunk[:room])
+                    print(">>> 录音达到上限，截断并结束本轮 bytes=", len(audio_buffer))
+                    receiving_audio = False
+                    if len(audio_buffer) > 0:
+                        if pending_response is not None or (
+                            processing_task is not None and not processing_task.done()
+                        ):
+                            abandon_current_reply(interrupted=True)
+                        pcm_data = bytes(audio_buffer)
+                        audio_buffer.clear()
+                        last_prefix_asr_len = 0
+                        rid = current_req_id
+                        processing_task = asyncio.create_task(
+                            process_voice_request(pcm_data, rid)
+                        )
+                        print(">>> 已启动处理任务(满缓冲) id=", rid, "bytes=", len(pcm_data))
+                    continue
+                audio_buffer.extend(chunk)
+                # 每增加约 0.5 秒音频才做一次提前识别快照，避免每个小包全量拷贝
+                if len(audio_buffer) - last_prefix_asr_len >= PREFIX_ASR_MIN_NEW_BYTES:
+                    last_prefix_asr_len = len(audio_buffer)
+                    maybe_start_prefix_asr(bytes(audio_buffer))
 
     except WebSocketDisconnect:
         print("ESP32 WebSocket 断开")
