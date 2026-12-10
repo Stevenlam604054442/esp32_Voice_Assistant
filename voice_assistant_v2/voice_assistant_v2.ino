@@ -7,7 +7,7 @@
 // 3. 断线后续传：空闲时若收到 audio_start，仍进入播放（不再丢二进制）
 // 4. 播放中按键：先发 cancel，再开始新录音（真正打断）
 // 5. 录音块与丢弃缓冲优先放 PSRAM（N16R8 有 8MB）
-// 6. WiFi/服务器地址放到 secrets.h，源码不再硬编码密码
+// 6. WiFi 名、密码、服务器地址由配网写入 NVS，端口固定 8000
 // ============================================================
 #include <Wire.h>
 #include <U8g2lib.h>
@@ -28,7 +28,8 @@
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
-#include "secrets.h"
+// 端口固定 8000。WiFi 名、密码、服务器地址由配网写入 NVS，不再读 secrets.h。
+static const uint16_t SERVER_PORT = 8000;
 // 下行 Opus 解码：Arduino 库管理器安装 pschatzmann/codec-opus（提供 opus.h）
 // 不要整套装 audio-tools，只要 codec-opus 即可
 #include <opus.h>

@@ -9,8 +9,7 @@
 ```
 esp32/
 ├── voice_assistant_v2/              # 当前设备端（Arduino）
-│   ├── voice_assistant_v2.ino
-│   └── secrets.h                    # WiFi 和服务器地址，不提交
+│   └── voice_assistant_v2.ino
 ├── Voice_server/                    # 当前后端
 │   ├── server_v2.py                 # FastAPI + WebSocket
 │   ├── config_v2.py                 # 密钥走环境变量，不提交
@@ -91,9 +90,8 @@ python server_v2.py
 ## 烧录设备
 
 1. 用 Arduino IDE 打开 `voice_assistant_v2/voice_assistant_v2.ino`。
-2. 复制 `secrets.example.h` 为同目录下的 `secrets.h`，填入 WiFi 名称、密码和后端电脑的局域网地址。
-3. 开发板选 ESP32-S3，上传。
-4. 设备和运行后端的电脑要在同一局域网。
+2. 开发板选 ESP32-S3，上传。
+3. 开机后用配网键或首次开机的热点填写 WiFi 和服务器地址，见下面「配网」。
 
 ## 配网
 
