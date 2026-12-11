@@ -136,3 +136,9 @@ g2pw_parts/
 
 # Piper 中文音素数据，体积大，本机保留，不提交
 Voice_server/g2pW/
+
+# 本机编译工具和改动前备份，不提交
+_arduino-cli/
+_arduino-cli.zip
+_ota_backup_*/
+backup_hardening_*/

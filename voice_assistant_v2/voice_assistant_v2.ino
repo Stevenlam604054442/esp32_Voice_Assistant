@@ -23,13 +23,20 @@
 #include "freertos/queue.h"
 #include "freertos/stream_buffer.h"
 #include "esp_heap_caps.h"
+#include "esp_system.h"
+#include "esp_task_wdt.h"
 #include <WebSocketsClient.h>
+#include <Update.h>
+#include "mbedtls/sha256.h"
 #include <atomic>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
 // 端口固定 8000。WiFi 名、密码、服务器地址由配网写入 NVS，不再读 secrets.h。
 static const uint16_t SERVER_PORT = 8000;
+// 当前固件版本。OTA 文件名 firmware_数字.bin 里的数字必须大于这个值才会更新。
+// 第一次 USB 烧录本文件后是 1；以后要 OTA，把这里改成更大的数，导出 bin，改名为 firmware_该数字.bin。
+static const uint32_t FIRMWARE_VERSION = 3;
 // 下行 Opus 解码：Arduino 库管理器安装 pschatzmann/codec-opus（提供 opus.h）
 // 不要整套装 audio-tools，只要 codec-opus 即可
 #include <opus.h>
@@ -58,6 +65,12 @@ struct Ctrl;
 #define PLAYER_LRC  13
 #define PLAYER_VOLUME 0.1f
 
+// 任务看门狗：业务任务登记后超时未喂狗则复位。Arduino 已初始化 TWDT，后面用 reconfigure。
+static const uint32_t TWDT_TIMEOUT_MS = 10000;
+// 复位原因单独开 NVS，不和配网 netcfg 混用
+static const char* RSTLOG_NS = "rstlog";
+static const char* RSTLOG_KEY = "last_rst";
+
 static const uint32_t SAMPLE_RATE_HZ        = 16000;
 static const uint32_t DEBOUNCE_MS           = 100;
 static const uint32_t BUTTON_POLL_MS        = 10;
@@ -78,7 +91,7 @@ static const uint32_t DRAIN_GRACE_MS        = 200;  // 一块采集约 128ms，�
 // ============================================================
 // 状态与事件
 // ============================================================
-enum VoiceState { VOICE_IDLE, VOICE_RECORDING, VOICE_PROCESSING, VOICE_PLAYING };
+enum VoiceState { VOICE_IDLE, VOICE_RECORDING, VOICE_PROCESSING, VOICE_PLAYING, VOICE_OTA_CONFIRM, VOICE_OTA_UPDATING };
 
 enum EventType {
     EVT_BTN_DOWN,
@@ -117,6 +130,33 @@ static std::atomic<bool> expect_resume{false}; // 断线时若在处理/播放�
 static std::atomic<bool> discard_reply_until_record{false};
 static std::atomic<uint32_t> play_written_bytes{0}; // 本次 audio_start 之后真正写进 I2S 的字节（PCM）
 static std::atomic<uint32_t> play_base_bytes{0};    // 续传时服务器已经发过的 PCM 字节
+
+// ---- 局域网 OTA（WebSocket）----
+static const uint32_t OTA_CONFIRM_TIMEOUT_MS = 30000;
+static const uint32_t OTA_MSG_HOLD_MS = 2000;
+static const uint32_t OTA_QUERY_TIMEOUT_MS = 5000;
+static const uint32_t OTA_STALL_TIMEOUT_MS = 15000; // 接收固件时超过这么久没有新字节，判传输卡住
+static std::atomic<bool> prov_long_press{false};
+static std::atomic<bool> ota_info_ready{false};
+static std::atomic<bool> ota_available{false};
+static std::atomic<bool> ota_begin_ok{false};
+static std::atomic<bool> ota_begin_seen{false};
+static std::atomic<bool> ota_receiving{false};
+static std::atomic<bool> ota_finished{false};   // 成功或失败都置位，voice_task 负责重启
+static std::atomic<bool> ota_success{false};
+static std::atomic<uint32_t> ota_bytes_done{0};
+static std::atomic<uint32_t> ota_bytes_total{0};
+static uint32_t ota_remote_version = 0;
+static char ota_remote_sha256[65] = {0};
+static char ota_fail_reason[40] = {0};
+static mbedtls_sha256_context ota_sha_ctx;
+static bool ota_sha_inited = false;
+static bool ota_update_begun = false;
+static uint32_t ota_confirm_at = 0;
+static uint32_t ota_last_progress_at = 0;
+static uint32_t opus_fail_streak = 0;
+static const uint32_t OPUS_FAIL_ABORT = 8; // 连续解码失败太多次，结束本轮播放
+
 // 下行 codec：audio_start 带 "codec":"opus" 时为 true；缺省仍按 PCM，避免旧后端误伤
 static bool reply_is_opus = false;
 static OpusDecoder* opus_decoder = nullptr;
@@ -185,16 +225,26 @@ static inline int16_t* sample_block(uint8_t idx) {
 // JSON 小解析（不引入 ArduinoJson）
 // ============================================================
 static bool json_find_key(const char* json, const char* key, const char** value_start) {
-    char pat[48];
-    snprintf(pat, sizeof(pat), "\"%s\"", key);
-    const char* p = strstr(json, pat);
-    if (!p) return false;
-    p = strchr(p + strlen(pat), ':');
-    if (!p) return false;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    *value_start = p;
-    return true;
+    // 只认对象键位置，前面应是 { 或 ,（允许空白），避免值里的文本误匹配
+    if (!json || !key || !value_start) return false;
+    const size_t klen = strlen(key);
+    for (const char* p = json; *p; ++p) {
+        if (*p != '"') continue;
+        if (p > json) {
+            const char* b = p - 1;
+            while (b > json && (*b == ' ' || *b == '\t' || *b == '\n' || *b == '\r')) b--;
+            if (*b != '{' && *b != ',') continue;
+        }
+        if (strncmp(p + 1, key, klen) != 0 || p[1 + klen] != '"') continue;
+        const char* q = p + 1 + klen + 1;
+        while (*q == ' ' || *q == '\t') q++;
+        if (*q != ':') continue;
+        q++;
+        while (*q == ' ' || *q == '\t') q++;
+        *value_start = q;
+        return true;
+    }
+    return false;
 }
 
 static bool json_get_string(const char* json, const char* key, char* out, size_t outlen) {
@@ -219,19 +269,31 @@ static long json_get_long(const char* json, const char* key, long def) {
 // ============================================================
 // 工具
 // ============================================================
+static bool event_is_critical(EventType t) {
+    return t == EVT_UPLOAD_DONE || t == EVT_UPLOAD_FAILED || t == EVT_BUSY ||
+           t == EVT_ERROR || t == EVT_REPLY_AUDIO_START || t == EVT_PLAY_DRAINED ||
+           t == EVT_WS_DISCONNECTED || t == EVT_WS_CONNECTED;
+}
+
 static void post_event(EventType t) {
     if (!event_q) return;
     Event e{t, session_id.load()};
     // 关键控制事件短等一下，避免队列短暂满时把 busy/error/上传结果丢掉
-    TickType_t wait = 0;
-    if (t == EVT_UPLOAD_DONE || t == EVT_UPLOAD_FAILED || t == EVT_BUSY ||
-        t == EVT_ERROR || t == EVT_REPLY_AUDIO_START || t == EVT_PLAY_DRAINED ||
-        t == EVT_WS_DISCONNECTED || t == EVT_WS_CONNECTED) {
-        wait = pdMS_TO_TICKS(20);
+    TickType_t wait = event_is_critical(t) ? pdMS_TO_TICKS(20) : 0;
+    if (xQueueSend(event_q, &e, wait) == pdTRUE) return;
+    if (event_is_critical(t)) {
+        // 队列满时丢掉一个最旧事件再试一次，尽量保住断线/播放/上传结果
+        Event drop;
+        if (xQueueReceive(event_q, &drop, 0) == pdTRUE) {
+            if (xQueueSend(event_q, &e, 0) == pdTRUE) {
+                Serial.printf("事件队列满，丢旧事件 %d 保关键 %d\n", (int)drop.type, (int)t);
+                return;
+            }
+            // 塞不回去就丢新的，并把旧的放回队头
+            xQueueSendToFront(event_q, &drop, 0);
+        }
     }
-    if (xQueueSend(event_q, &e, wait) != pdTRUE) {
-        Serial.printf("事件队列满，丢事件 %d\n", (int)t);
-    }
+    Serial.printf("事件队列满，丢事件 %d\n", (int)t);
 }
 
 static void store_message_cstr(const char* s) {
@@ -283,10 +345,105 @@ static void player_init() {
 static inline void player_on()  { digitalWrite(PLAYER_SD, HIGH); }
 static inline void player_off() { digitalWrite(PLAYER_SD, LOW); }
 
+// ============================================================
+// 复位原因 + 任务看门狗
+// ============================================================
+static TaskHandle_t th_wifi = NULL;
+static TaskHandle_t th_button = NULL;
+static TaskHandle_t th_upload = NULL;
+static TaskHandle_t th_player = NULL;
+static TaskHandle_t th_voice = NULL;
+static TaskHandle_t th_audio = NULL;
+
+static const char* reset_reason_str(esp_reset_reason_t r) {
+    switch (r) {
+        case ESP_RST_UNKNOWN:   return "UNKNOWN";
+        case ESP_RST_POWERON:   return "POWERON(上电/掉电后再上电)";
+        case ESP_RST_EXT:       return "EXT(外部复位/EN脚)";
+        case ESP_RST_SW:        return "SW(软件重启)";
+        case ESP_RST_PANIC:     return "PANIC(崩溃)";
+        case ESP_RST_INT_WDT:   return "INT_WDT(中断看门狗)";
+        case ESP_RST_TASK_WDT:  return "TASK_WDT(任务看门狗)";
+        case ESP_RST_WDT:       return "WDT(其它看门狗)";
+        case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+        case ESP_RST_BROWNOUT:  return "BROWNOUT(欠压)";
+        case ESP_RST_SDIO:      return "SDIO";
+        default:                return "OTHER";
+    }
+}
+
+static void print_and_save_reset_reason() {
+    esp_reset_reason_t now = esp_reset_reason();
+    int32_t prev = -1;
+    Preferences prefs;
+    if (prefs.begin(RSTLOG_NS, true)) {
+        // 没有记录时返回 -1；合法 esp_reset_reason_t 都 >= 0
+        prev = prefs.getInt(RSTLOG_KEY, -1);
+        prefs.end();
+    }
+    Serial.printf("本次复位原因: %d %s\n", (int)now, reset_reason_str(now));
+    if (prev < 0) Serial.println("NVS上次复位原因: (无记录)");
+    else Serial.printf("NVS上次复位原因: %d %s\n", (int)prev, reset_reason_str((esp_reset_reason_t)prev));
+
+    if (prefs.begin(RSTLOG_NS, false)) {
+        prefs.putInt(RSTLOG_KEY, (int32_t)now);
+        prefs.end();
+    }
+}
+
+static inline void twdt_feed(void) {
+    // 任务刚创建、还没登记时喂狗，库会打印 task not found。
+    // 先查当前任务是否已登记，没登记就跳过，不调用 reset。
+    if (esp_task_wdt_status(NULL) != ESP_OK) return;
+    (void)esp_task_wdt_reset();
+}
+
+static void twdt_add_one(TaskHandle_t h, const char* name) {
+    if (h == NULL) {
+        Serial.printf("TWDT跳过(无句柄): %s\n", name);
+        return;
+    }
+    esp_err_t e = esp_task_wdt_add(h);
+    Serial.printf("TWDT监视 %s: %s\n", name, esp_err_to_name(e));
+}
+
+// 任务都建好之后再改超时、登记业务任务。Arduino 默认已 init，优先 reconfigure。
+static void twdt_arm_after_tasks(void) {
+    esp_task_wdt_config_t cfg = {};
+    cfg.timeout_ms = TWDT_TIMEOUT_MS;
+#if defined(portNUM_PROCESSORS)
+    cfg.idle_core_mask = (1U << portNUM_PROCESSORS) - 1U;
+#else
+    cfg.idle_core_mask = 0x3;  // ESP32-S3 双核
+#endif
+    cfg.trigger_panic = true;
+
+    esp_err_t err = esp_task_wdt_reconfigure(&cfg);
+    if (err == ESP_ERR_INVALID_STATE) {
+        err = esp_task_wdt_init(&cfg);
+    }
+    Serial.printf("任务看门狗配置: timeout=%ums cores_mask=0x%lx ret=%s\n",
+                  (unsigned)TWDT_TIMEOUT_MS,
+                  (unsigned long)cfg.idle_core_mask,
+                  esp_err_to_name(err));
+
+    twdt_add_one(th_wifi, "WiFiTask");
+    twdt_add_one(th_button, "button_task");
+    twdt_add_one(th_upload, "UploadTask");
+    twdt_add_one(th_player, "PlayerTask");
+    twdt_add_one(th_voice, "voice_task");
+    twdt_add_one(th_audio, "AudioTask");
+    // setup/loop 跑在 loopTask 上，登记当前任务
+    {
+        esp_err_t e = esp_task_wdt_add(NULL);
+        Serial.printf("TWDT监视 loopTask: %s\n", esp_err_to_name(e));
+    }
+}
+
 // 配网：NVS 里有记录就用记录连路由器；没有记录才开热点。
 // 断线后只重连，不再开热点。
 // 配网键 GPIO15：短按进入配网，配网中再短按则放弃并回到原来的网络。
-// 长按先空着，留给以后的局域网 OTA。
+// 长按（按满 2 秒再松开）进入局域网 OTA 确认页。
 static const char* PROV_AP_SSID = "Xiaoman-Setup";
 static const byte DNS_PORT = 53;
 static const uint32_t PROV_LONG_MS = 2000;
@@ -336,7 +493,8 @@ static void prov_button_poll() {
                 prov_short_press = true;
                 Serial.println("配网键短按");
             } else {
-                Serial.println("配网键长按，留给以后的 OTA");
+                prov_long_press = true;
+                Serial.println("配网键长按");
             }
         }
     }
@@ -344,6 +502,10 @@ static void prov_button_poll() {
 
 static bool take_prov_short_press() {
     return prov_short_press.exchange(false);
+}
+
+static bool take_prov_long_press() {
+    return prov_long_press.exchange(false);
 }
 
 static DNSServer dns_server;
@@ -520,6 +682,7 @@ static void run_provisioning() {
     prov_draw_prompt(0);
 
     while (!prov_saved) {
+        twdt_feed();  // 配网可能等人很久，不能因为等人复位
         if (!prov_button_task_ready.load()) prov_button_poll();
         if (take_prov_short_press()) {
             if (cfg_ssid[0] != '\0') {
@@ -569,7 +732,9 @@ static void WiFiTask(void *pvParameters) {
     // 开机 WiFi.begin 之后先让它自己连。任务一启动就 reconnect，会撞上
     // “sta is connecting, return error”。
     uint32_t last_reconnect_at = millis();
+    uint32_t backoff_ms = 8000;
     for (;;) {
+        twdt_feed();
         wl_status_t st = WiFi.status();
         bool now = (st == WL_CONNECTED);
         if (now != last) {
@@ -582,16 +747,174 @@ static void WiFiTask(void *pvParameters) {
                             st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
         if (really_down && !prov_active.load()) {
             uint32_t t = millis();
-            if (t - last_reconnect_at >= 8000) {
-                Serial.println("WiFi 重连");
+            // 密码错/路由器关机时不要 8 秒狂重连，逐步拉长到 30 秒
+            if (t - last_reconnect_at >= backoff_ms) {
+                Serial.printf("WiFi 重连（间隔 %u ms）\n", (unsigned)backoff_ms);
                 WiFi.disconnect(false);
-                WiFi.begin(cfg_ssid, cfg_pass);
+                if (cfg_ssid[0] != '\0') {
+                    WiFi.begin(cfg_ssid, cfg_pass);
+                }
                 last_reconnect_at = t;
+                if (backoff_ms < 30000) backoff_ms += 4000;
             }
         } else if (now) {
             last_reconnect_at = millis();
+            backoff_ms = 8000; // 连上后恢复，下次掉线仍从 8 秒起
         }
         vTaskDelay(pdMS_TO_TICKS(3000));
+    }
+}
+
+// ============================================================
+// 局域网 OTA
+// ============================================================
+static void ota_clear_session_flags() {
+    ota_info_ready = false;
+    ota_available = false;
+    ota_begin_ok = false;
+    ota_begin_seen = false;
+    ota_receiving = false;
+    ota_finished = false;
+    ota_success = false;
+    ota_bytes_done = 0;
+    ota_bytes_total = 0;
+    ota_last_progress_at = 0;
+    ota_remote_version = 0;
+    ota_remote_sha256[0] = '\0';
+    ota_fail_reason[0] = '\0';
+}
+
+static void ota_sha_reset() {
+    if (ota_sha_inited) {
+        mbedtls_sha256_free(&ota_sha_ctx);
+        ota_sha_inited = false;
+    }
+    mbedtls_sha256_init(&ota_sha_ctx);
+    mbedtls_sha256_starts(&ota_sha_ctx, 0);
+    ota_sha_inited = true;
+}
+
+static void ota_sha_free() {
+    if (ota_sha_inited) {
+        mbedtls_sha256_free(&ota_sha_ctx);
+        ota_sha_inited = false;
+    }
+}
+
+static void ota_set_fail(const char* why) {
+    if (ota_finished.load()) return;
+    strncpy(ota_fail_reason, why ? why : "更新失败", sizeof(ota_fail_reason) - 1);
+    ota_fail_reason[sizeof(ota_fail_reason) - 1] = '\0';
+    ota_receiving = false;
+    ota_success = false;
+    if (ota_update_begun) {
+        Update.abort();
+        ota_update_begun = false;
+    }
+    ota_sha_free();
+    ota_finished = true;
+    Serial.printf("OTA失败: %s\n", ota_fail_reason);
+}
+
+static bool ota_hex_eq(const char* a, const uint8_t digest[32]) {
+    if (!a || strlen(a) != 64) return false;
+    for (int i = 0; i < 32; i++) {
+        char pair[3] = {a[i * 2], a[i * 2 + 1], 0};
+        char* end = nullptr;
+        long v = strtol(pair, &end, 16);
+        if (end == pair || v < 0 || v > 255) return false;
+        if ((uint8_t)v != digest[i]) return false;
+    }
+    return true;
+}
+
+static void ota_handle_bin(const uint8_t* payload, size_t length) {
+    if (!ota_receiving.load() || ota_finished.load()) return;
+    twdt_feed();
+    if (payload == NULL || length == 0) return;
+
+    uint32_t done = ota_bytes_done.load();
+    uint32_t total = ota_bytes_total.load();
+    if (total == 0) {
+        ota_set_fail("固件大小无效");
+        return;
+    }
+    if (done == 0) {
+        if (payload[0] != 0xE9) {
+            ota_set_fail("不是固件镜像");
+            return;
+        }
+    }
+    if (done + (uint32_t)length > total) {
+        ota_set_fail("固件长度异常");
+        return;
+    }
+
+    size_t wrote = Update.write(const_cast<uint8_t*>(payload), length);
+    if (wrote != length) {
+        ota_set_fail("写入Flash失败");
+        return;
+    }
+    if (ota_sha_inited) {
+        mbedtls_sha256_update(&ota_sha_ctx, payload, length);
+    }
+    ota_bytes_done = done + (uint32_t)length;
+    ota_last_progress_at = millis();
+    twdt_feed();
+}
+
+static void ota_finalize_from_end() {
+    if (ota_finished.load()) return;
+    twdt_feed();
+    uint32_t done = ota_bytes_done.load();
+    uint32_t total = ota_bytes_total.load();
+    if (done != total) {
+        ota_set_fail("接收不完整");
+        return;
+    }
+    uint8_t digest[32];
+    if (!ota_sha_inited) {
+        ota_set_fail("校验未开始");
+        return;
+    }
+    mbedtls_sha256_finish(&ota_sha_ctx, digest);
+    ota_sha_free();
+    if (!ota_hex_eq(ota_remote_sha256, digest)) {
+        ota_set_fail("校验失败");
+        return;
+    }
+    // end(false)：必须正好写满 begin 时声明的大小
+    if (!Update.end(false)) {
+        ota_set_fail("镜像无效");
+        ota_update_begun = false;
+        return;
+    }
+    ota_update_begun = false;
+    ota_receiving = false;
+    ota_success = true;
+    ota_finished = true;
+    Serial.println("OTA校验通过，准备重启切换分区");
+}
+
+static void screen_show_ota_progress(uint32_t done, uint32_t total) {
+    u8g2.clearBuffer();
+    u8g2.drawUTF8(0, 12, "正在更新固件");
+    u8g2.drawFrame(0, 18, 128, 10);
+    int w = 0;
+    if (total > 0) {
+        w = (int)(((uint64_t)done * 126ULL) / (uint64_t)total);
+        if (w > 126) w = 126;
+    }
+    if (w > 0) u8g2.drawBox(1, 19, w, 8);
+    u8g2.sendBuffer();
+}
+
+static void ota_hold_message(const char* line1, const char* line2) {
+    uint32_t t0 = millis();
+    while ((millis() - t0) < OTA_MSG_HOLD_MS) {
+        twdt_feed();
+        screen_show(0, line1, line2);
+        vTaskDelay(pdMS_TO_TICKS(40));
     }
 }
 
@@ -642,6 +965,8 @@ static bool ensure_opus_decoder() {
 
 static void push_reply_audio(const uint8_t* payload, size_t length) {
     // v2：只要已收到 audio_start（reply_started），就收；允许从空闲被拉进播放
+    VoiceState vst = voice_state.load();
+    if (vst == VOICE_OTA_CONFIRM || vst == VOICE_OTA_UPDATING) return;
     if (discard_reply_until_record.load()) return;
     if (payload == NULL || !reply_started.load()) return;
 
@@ -660,8 +985,14 @@ static void push_reply_audio(const uint8_t* payload, size_t length) {
         );
         if (nsamples < 0) {
             Serial.printf("Opus 解码失败 %d\n", nsamples);
+            opus_fail_streak++;
+            if (opus_fail_streak >= OPUS_FAIL_ABORT) {
+                set_hint("解码失败");
+                post_event(EVT_ERROR);
+            }
             return;
         }
+        opus_fail_streak = 0;
         push_pcm_to_play_stream(opus_pcm_out, nsamples);
         return;
     }
@@ -677,6 +1008,11 @@ static void handle_ctrl_json(const char* json) {
     if (!json_get_string(json, "type", typ, sizeof(typ))) return;
 
     if (strcmp(typ, "audio_start") == 0) {
+        VoiceState vst = voice_state.load();
+        if (vst == VOICE_OTA_CONFIRM || vst == VOICE_OTA_UPDATING) {
+            Serial.println("OTA中，忽略 audio_start");
+            return;
+        }
         if (discard_reply_until_record.load()) {
             Serial.println("配网打断后的旧回答，丢弃 audio_start");
             return;
@@ -702,11 +1038,15 @@ static void handle_ctrl_json(const char* json) {
         reply_drained = false;
         play_written_bytes = 0;
         play_base_bytes = (uint32_t)json_get_long(json, "pcm_offset", 0);
+        opus_fail_streak = 0;
         xSemaphoreTake(text_mutex, portMAX_DELAY);
         sub_cue_count = 0;
         xSemaphoreGive(text_mutex);
         post_event(EVT_REPLY_AUDIO_START);
     } else if (strcmp(typ, "audio_end") == 0) {
+        if (discard_reply_until_record.load()) return;
+        VoiceState vst = voice_state.load();
+        if (vst == VOICE_OTA_CONFIRM || vst == VOICE_OTA_UPDATING) return;
         Serial.println("音频接收完成");
         reply_end_seen = true;
     } else if (strcmp(typ, "sub_cue") == 0) {
@@ -736,15 +1076,89 @@ static void handle_ctrl_json(const char* json) {
         }
     } else if (strcmp(typ, "busy") == 0) {
         char msg[64];
-        if (!json_get_string(json, "msg", msg, sizeof(msg))) strncpy(msg, "服务器忙", sizeof(msg));
+        if (!json_get_string(json, "msg", msg, sizeof(msg))) {
+            strncpy(msg, "服务器忙", sizeof(msg) - 1);
+            msg[sizeof(msg) - 1] = '\0';
+        }
         set_hint(msg);
         post_event(EVT_BUSY);
     } else if (strcmp(typ, "error") == 0) {
         char msg[64];
-        if (!json_get_string(json, "msg", msg, sizeof(msg))) strncpy(msg, "服务器错误", sizeof(msg));
+        if (!json_get_string(json, "msg", msg, sizeof(msg))) {
+            strncpy(msg, "服务器错误", sizeof(msg) - 1);
+            msg[sizeof(msg) - 1] = '\0';
+        }
         set_hint(msg);
         store_message_cstr(msg);
         post_event(EVT_ERROR);
+    } else if (strcmp(typ, "ota_info") == 0) {
+        // 后端发 1/0；顺带兼容 true/false
+        {
+            const char* av = nullptr;
+            bool avail = (json_get_long(json, "available", 0) != 0);
+            if (json_find_key(json, "available", &av) && av) {
+                if (strncmp(av, "true", 4) == 0) avail = true;
+                else if (strncmp(av, "false", 5) == 0) avail = false;
+            }
+            ota_available = avail;
+        }
+        ota_remote_version = (uint32_t)json_get_long(json, "version", 0);
+        ota_bytes_total = (uint32_t)json_get_long(json, "size", 0);
+        if (!json_get_string(json, "sha256", ota_remote_sha256, sizeof(ota_remote_sha256))) {
+            ota_remote_sha256[0] = '\0';
+        }
+        ota_info_ready = true;
+        Serial.printf("ota_info available=%d version=%u size=%u\n",
+                      ota_available.load() ? 1 : 0,
+                      (unsigned)ota_remote_version,
+                      (unsigned)ota_bytes_total.load());
+    } else if (strcmp(typ, "ota_begin") == 0) {
+        ota_begin_seen = true;
+        bool ok = (json_get_long(json, "ok", 0) != 0);
+        {
+            const char* okp = nullptr;
+            if (json_find_key(json, "ok", &okp) && okp) {
+                if (strncmp(okp, "true", 4) == 0) ok = true;
+                else if (strncmp(okp, "false", 5) == 0) ok = false;
+            }
+        }
+        ota_begin_ok = ok;
+        if (!ok) {
+            char msg[40];
+            if (!json_get_string(json, "msg", msg, sizeof(msg))) {
+                strncpy(msg, "服务器拒绝更新", sizeof(msg) - 1);
+                msg[sizeof(msg) - 1] = '\0';
+            }
+            ota_set_fail(msg);
+        } else {
+            ota_remote_version = (uint32_t)json_get_long(json, "version", (long)ota_remote_version);
+            uint32_t sz = (uint32_t)json_get_long(json, "size", (long)ota_bytes_total.load());
+            ota_bytes_total = sz;
+            char sha[65];
+            if (json_get_string(json, "sha256", sha, sizeof(sha)) && sha[0]) {
+                strncpy(ota_remote_sha256, sha, sizeof(ota_remote_sha256) - 1);
+                ota_remote_sha256[sizeof(ota_remote_sha256) - 1] = '\0';
+            }
+            if (sz == 0 || ota_remote_sha256[0] == '\0') {
+                ota_set_fail("固件信息无效");
+            } else if (!Update.begin(sz)) {
+                ota_set_fail("无法开始写入");
+            } else {
+                ota_update_begun = true;
+                ota_bytes_done = 0;
+                ota_last_progress_at = millis();
+                ota_sha_reset();
+                ota_receiving = true;
+                Serial.printf("OTA开始接收 version=%u size=%u\n",
+                              (unsigned)ota_remote_version, (unsigned)sz);
+            }
+        }
+    } else if (strcmp(typ, "ota_end") == 0) {
+        if (!ota_receiving.load() && !ota_finished.load()) {
+            ota_set_fail("未在更新中");
+        } else if (!ota_finished.load()) {
+            ota_finalize_from_end();
+        }
     } else if (strcmp(typ, "ack") == 0) {
         // 忽略；串口可看
         Serial.printf("ack: %s\n", json);
@@ -767,6 +1181,9 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
         }
         Serial.println();
         ws_connected = false;
+        if (ota_receiving.load() && !ota_finished.load()) {
+            ota_set_fail("传输中断");
+        }
         post_event(EVT_WS_DISCONNECTED);
         break;
     case WStype_ERROR:
@@ -775,6 +1192,7 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
         post_event(EVT_WS_DISCONNECTED);
         break;
     case WStype_TEXT: {
+        if (payload == NULL || length == 0) break;
         // 兼容：仍接受旧的纯文本协议，方便对照
         if (length == 11 && memcmp(payload, "audio_start", 11) == 0) {
             if (discard_reply_until_record.load()) {
@@ -820,7 +1238,10 @@ static void websocket_event_handler(WStype_t type, uint8_t * payload, size_t len
         break;
     }
     case WStype_BIN:
-        push_reply_audio(payload, length);
+        // 升级中的二进制是固件分块，不能当下行 Opus/PCM 去播
+        if (payload == NULL || length == 0) break;
+        if (ota_receiving.load()) ota_handle_bin(payload, length);
+        else push_reply_audio(payload, length);
         break;
     default:
         break;
@@ -900,6 +1321,7 @@ static void task_button(void *pvParameters) {
     bool stable = raw_last;
     uint32_t changed_at = millis();
     for (;;) {
+        twdt_feed();
         bool raw = digitalRead(BUTTON_PIN);
         uint32_t now = millis();
         if (raw != raw_last) { raw_last = raw; changed_at = now; }
@@ -922,6 +1344,7 @@ static void AudioTask(void *pvParameters) {
     uint32_t held_session = 0;
 
     for (;;) {
+        twdt_feed();
         bool rec = capture_enabled.load();
         if (rec && !held) {
             held = (xQueueReceive(free_q, &idx, 0) == pdTRUE);
@@ -954,7 +1377,9 @@ static void AudioTask(void *pvParameters) {
 static void UploadTask(void *pvParameters) {
     uint32_t my_session;
     for (;;) {
-        if (xQueueReceive(upload_cmd_q, &my_session, portMAX_DELAY) != pdTRUE) continue;
+        twdt_feed();
+        // 空闲不能 portMAX_DELAY：否则永远等命令时无法喂狗，会被当成卡死
+        if (xQueueReceive(upload_cmd_q, &my_session, pdMS_TO_TICKS(1000)) != pdTRUE) continue;
 
         bool started = ws_send_ctrl("audio_start", my_session);
         if (!started) {
@@ -971,6 +1396,7 @@ static void UploadTask(void *pvParameters) {
         uint32_t empty_since = 0;
 
         for (;;) {
+            twdt_feed();
             if (session_id.load() != my_session || upload_abort.load()) { aborted = true; break; }
 
             uint8_t idx;
@@ -997,14 +1423,16 @@ static void UploadTask(void *pvParameters) {
         if (aborted) {
             uint8_t idx;
             while (xQueueReceive(filled_q, &idx, 0) == pdTRUE) xQueueSend(free_q, &idx, 0);
-            if (session_id.load() == my_session) ws_send_ctrl("audio_end", my_session);
+            // 被打断/取消时不要补 audio_end，否则服务器可能把半截录音拿去识别
+            if (session_id.load() == my_session) ws_send_ctrl("cancel", my_session);
             continue;
         }
 
         if (failed) {
             uint8_t idx;
             while (xQueueReceive(filled_q, &idx, 0) == pdTRUE) xQueueSend(free_q, &idx, 0);
-            if (session_id.load() == my_session) ws_send_ctrl("audio_end", my_session);
+            // 上传中途失败同样发 cancel，避免服务器按 audio_end 处理残缺音频，再把回答推回空闲设备
+            if (session_id.load() == my_session) ws_send_ctrl("cancel", my_session);
             post_event(EVT_UPLOAD_FAILED);
             continue;
         }
@@ -1031,13 +1459,17 @@ static void PlayerTask(void *pvParameters) {
     bool primed = false;  // 预缓冲够了才开始往 I2S 写
 
     for (;;) {
+        twdt_feed();
         uint32_t f = play_flush_req.load();
         if (f != flush_seen) {
             flush_seen = f;
             pending = 0;
             pending_off = 0;
             primed = false;
-            while (xStreamBufferReceive(play_stream, buf, sizeof(buf), 0) > 0) {}
+            // 大缓冲清空时也喂狗，避免极端情况下连清多次触发看门狗
+            while (xStreamBufferReceive(play_stream, buf, sizeof(buf), 0) > 0) {
+                twdt_feed();
+            }
             tail_timing = false;
         }
 
@@ -1182,6 +1614,32 @@ static void enter_playing(Ctrl& c) {
 static void back_to_idle(Ctrl& c, const char* why) {
     capture_enabled = false;
     upload_abort = true;
+    upload_stop = false;
+    reply_started = false;
+    reply_end_seen = false;
+    reply_drained = false;
+    reply_is_opus = false;
+    reply_play = false;
+    expect_resume = false;
+    opus_fail_streak = 0;
+    play_flush_req.fetch_add(1);
+    player_off();
+    voice_state = VOICE_IDLE;
+    Serial.printf("回到空闲状态（%s）丢块=%u 播放丢字节=%u\n", why ? why : "",
+                  (unsigned)discarded_chunks.load(), (unsigned)play_dropped_bytes.load());
+    // 回到空闲就停在空闲。按键还按着也不自动再录音，等下一次按下事件。
+    c.pending_down = c.pending_up = false;
+    c.btn_held = false;
+}
+
+// 进入 OTA 确认页：停掉当前录音/处理/播放，保持 STA 和 WebSocket，不开配网热点。
+static void enter_ota_confirm(Ctrl& c) {
+    discard_reply_until_record = true;
+    uint32_t old_sid = session_id.load();
+    session_id.fetch_add(1);
+    ws_send_ctrl("cancel", old_sid);
+    capture_enabled = false;
+    upload_abort = true;
     reply_started = false;
     reply_end_seen = false;
     reply_drained = false;
@@ -1190,12 +1648,104 @@ static void back_to_idle(Ctrl& c, const char* why) {
     expect_resume = false;
     play_flush_req.fetch_add(1);
     player_off();
-    voice_state = VOICE_IDLE;
-    Serial.printf("回到空闲状态（%s）丢块=%u 播放丢字节=%u\n", why,
-                  (unsigned)discarded_chunks.load(), (unsigned)play_dropped_bytes.load());
-
-    // 回到空闲就停在空闲。按键还按着也不自动再录音，等下一次按下事件。
+    ota_clear_session_flags();
     c.pending_down = c.pending_up = false;
+    // 清掉队列里旧的录音键事件，避免确认页把残留 EVT_BTN_DOWN 当成「是」
+    if (event_q) {
+        Event drop;
+        while (xQueueReceive(event_q, &drop, 0) == pdTRUE) {}
+    }
+    take_prov_short_press();
+    take_prov_long_press();
+    ota_confirm_at = millis();
+    voice_state = VOICE_OTA_CONFIRM;
+    Serial.println("进入OTA确认页");
+}
+
+static void ota_wait_and_restart_on_fail(Ctrl& c) {
+    const char* why = ota_fail_reason[0] ? ota_fail_reason : "更新失败";
+    ota_hold_message("更新失败", why);
+    Serial.printf("OTA失败后重启（仍运行旧固件）: %s\n", why);
+    // 不切换启动分区；abort 后重启还是旧程序
+    delay(50);
+    ESP.restart();
+}
+
+static bool ota_run_query_and_begin(Ctrl& c) {
+    if (!ws_connected.load()) {
+        ota_hold_message("未连接服务器", "");
+        back_to_idle(c, "OTA未连接服务器");
+        return false;
+    }
+
+    ota_clear_session_flags();
+    char qbuf[64];
+    snprintf(qbuf, sizeof(qbuf), "{\"type\":\"ota_query\",\"version\":%u}", (unsigned)FIRMWARE_VERSION);
+    if (!ws_send_txt(qbuf)) {
+        ota_hold_message("未连接服务器", "");
+        back_to_idle(c, "OTA查询发送失败");
+        return false;
+    }
+
+    uint32_t t0 = millis();
+    while (!ota_info_ready.load()) {
+        twdt_feed();
+        if (!ws_connected.load()) {
+            ota_hold_message("未连接服务器", "");
+            back_to_idle(c, "OTA查询时断开");
+            return false;
+        }
+        if ((millis() - t0) >= OTA_QUERY_TIMEOUT_MS) {
+            ota_hold_message("没有可更新固件", "查询超时");
+            back_to_idle(c, "OTA查询超时");
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (!ota_available.load() || ota_remote_version <= FIRMWARE_VERSION || ota_bytes_total.load() == 0) {
+        ota_hold_message("没有可更新固件", "");
+        back_to_idle(c, "没有可更新固件");
+        return false;
+    }
+
+    voice_state = VOICE_OTA_UPDATING;
+    screen_show_ota_progress(0, ota_bytes_total.load());
+
+    char bbuf[80];
+    snprintf(bbuf, sizeof(bbuf),
+             "{\"type\":\"ota_begin\",\"version\":%u}",
+             (unsigned)ota_remote_version);
+    if (!ws_send_txt(bbuf)) {
+        ota_set_fail("请求更新失败");
+        ota_wait_and_restart_on_fail(c);
+        return false;
+    }
+
+    t0 = millis();
+    while (!ota_begin_seen.load() && !ota_finished.load()) {
+        twdt_feed();
+        if (!ws_connected.load()) {
+            ota_set_fail("传输中断");
+            break;
+        }
+        if ((millis() - t0) >= OTA_QUERY_TIMEOUT_MS) {
+            ota_set_fail("开始更新超时");
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    if (ota_finished.load() && !ota_success.load()) {
+        ota_wait_and_restart_on_fail(c);
+        return false;
+    }
+    if (!ota_receiving.load() && !ota_finished.load()) {
+        ota_set_fail("未能开始更新");
+        ota_wait_and_restart_on_fail(c);
+        return false;
+    }
+    return true;
 }
 
 static void barge_in_to_record(Ctrl& c) {
@@ -1312,10 +1862,85 @@ static void task_voice(void *pvParameters) {
     bool drawn = false;
 
     for (;;) {
+        twdt_feed();
         Event e;
         bool got = (xQueueReceive(event_q, &e, pdMS_TO_TICKS(DISPLAY_PERIOD_MS)) == pdTRUE);
 
-        // 配网键打断是业务最高优先：先于录音键和当前状态处理。
+        VoiceState st0 = voice_state.load();
+
+        // OTA 更新中：两个键都失效，只刷进度；结束则重启。
+        if (st0 == VOICE_OTA_UPDATING) {
+            // 确认页残留的配网键事件丢掉，避免更新结束后误进配网
+            take_prov_short_press();
+            take_prov_long_press();
+            // 更新途中忽略按键事件。断线失败只在 WebSocket 回调里 ota_set_fail，
+            // 避免和 loop 里写 Flash/算哈希抢同一份 mbedtls 上下文。
+            (void)got;
+            if (ota_receiving.load() && !ota_finished.load()) {
+                uint32_t last = ota_last_progress_at;
+                if (last != 0 && (millis() - last) >= OTA_STALL_TIMEOUT_MS) {
+                    ota_set_fail("传输超时");
+                }
+            }
+            if (ota_finished.load()) {
+                if (ota_success.load()) {
+                    Serial.println("OTA成功，重启切换到新固件");
+                    screen_show(0, "更新成功", "正在重启");
+                    delay(300);
+                    ESP.restart();
+                }
+                ota_wait_and_restart_on_fail(c);
+            }
+            screen_show_ota_progress(ota_bytes_done.load(), ota_bytes_total.load());
+            drawn = false;
+            continue;
+        }
+
+        // OTA 确认页：GPIO15=否，GPIO46=是；30 秒无操作回空闲。
+        if (st0 == VOICE_OTA_CONFIRM) {
+            take_prov_long_press();  // 确认页长按也当取消
+            if (take_prov_short_press()) {
+                take_prov_long_press();
+                back_to_idle(c, "取消OTA");
+                drawn = false;
+                continue;
+            }
+            uint32_t now_c = millis();
+            if ((now_c - ota_confirm_at) >= OTA_CONFIRM_TIMEOUT_MS) {
+                take_prov_short_press();
+                take_prov_long_press();
+                back_to_idle(c, "OTA确认超时");
+                drawn = false;
+                continue;
+            }
+            if (got && e.type == EVT_BTN_DOWN) {
+                // 是：查询并开始更新
+                if (!ota_run_query_and_begin(c)) {
+                    drawn = false;
+                    continue;
+                }
+                drawn = false;
+                continue;
+            }
+            // 确认页只显示固定文案
+            screen_show(0, "是否更新固件", "否  是");
+            drawn = false;
+            continue;
+        }
+
+        // 配网键长按：进入 OTA（WiFi 未连接则只提示，不进确认页）
+        if (take_prov_long_press()) {
+            if (WiFi.status() != WL_CONNECTED) {
+                set_hint("先连上WiFi");
+                Serial.println("OTA：WiFi未连接");
+            } else {
+                enter_ota_confirm(c);
+                drawn = false;
+                continue;
+            }
+        }
+
+        // 配网键短按打断是业务最高优先：先于录音键和当前状态处理。
         if (take_prov_short_press()) {
             Serial.println("配网键：打断当前流程，进入配网");
             discard_reply_until_record = true;
@@ -1342,6 +1967,9 @@ static void task_voice(void *pvParameters) {
             }
             drawn = false;
             prov_short_press = false;
+            prov_long_press = false;
+            c.btn_held = false;
+            c.pending_down = c.pending_up = false;
             continue;
         }
 
@@ -1364,14 +1992,25 @@ static void task_voice(void *pvParameters) {
             } else if (e.type == EVT_WS_DISCONNECTED) {
                 if (st == VOICE_PROCESSING || st == VOICE_PLAYING) {
                     // 不断回空闲死等；标记可续传，停本地播放，等重连后的 audio_start
+                    // 必须清掉 reply_started，否则下一轮 PROCESSING 会立刻又 enter_playing，播空缓冲
                     expect_resume = true;
+                    reply_started = false;
+                    reply_end_seen = false;
+                    reply_drained = false;
+                    reply_is_opus = false;
                     reply_play = false;
                     player_off();
                     play_flush_req.fetch_add(1);
                     voice_state = VOICE_PROCESSING; // 用“等我想想”承接续传
+                    // 重新起算等待超时，避免播放已超过 45 秒时一断线就误判“等待后端回复超时”
+                    c.proc_start = millis();
+                    c.upload_done = true;
+                    c.upload_done_at = millis();
                     set_hint("重连中");
                     Serial.println("断线：等待续传");
                 } else if (st == VOICE_RECORDING) {
+                    // 录音中途断线：通知服务器丢掉半截，避免它还在 receiving
+                    ws_send_ctrl("cancel", session_id.load());
                     back_to_idle(c, "WebSocket断开");
                 }
             } else if (e.type == EVT_WS_CONNECTED) {
@@ -1381,8 +2020,14 @@ static void task_voice(void *pvParameters) {
             } else {
                 switch (st) {
                 case VOICE_IDLE:
-                    if (e.type == EVT_BTN_DOWN) start_recording(c);
-                    else if (e.type == EVT_REPLY_AUDIO_START) enter_playing(c); // 续传拉起
+                    if (e.type == EVT_BTN_DOWN) {
+                        if (!ws_connected.load()) {
+                            set_hint(WiFi.status() == WL_CONNECTED ? "等待ws连接" : "WiFi重连中");
+                            Serial.println("未连接服务器，忽略录音键");
+                        } else {
+                            start_recording(c);
+                        }
+                    } else if (e.type == EVT_REPLY_AUDIO_START) enter_playing(c); // 续传拉起
                     break;
                 case VOICE_RECORDING:
                     if (e.type == EVT_BTN_UP) {
@@ -1393,18 +2038,24 @@ static void task_voice(void *pvParameters) {
                             stop_recording(c);
                         }
                     }
-                    else if (e.type == EVT_UPLOAD_FAILED) back_to_idle(c, "上传失败");
-                    else if (e.type == EVT_BUSY || e.type == EVT_ERROR) {
+                    else if (e.type == EVT_UPLOAD_FAILED) {
+                        discard_reply_until_record = true;
+                        back_to_idle(c, "上传失败");
+                    } else if (e.type == EVT_BUSY || e.type == EVT_ERROR) {
                         if (strcmp(status_hint, "没有收到音频") == 0) {
                             Serial.println("忽略：没有收到音频");
                         } else {
+                            discard_reply_until_record = true;
                             back_to_idle(c, status_hint);
                         }
                     }
                     break;
                 case VOICE_PROCESSING:
                     if (e.type == EVT_UPLOAD_DONE) { c.upload_done = true; c.upload_done_at = now; }
-                    else if (e.type == EVT_UPLOAD_FAILED) back_to_idle(c, "上传失败");
+                    else if (e.type == EVT_UPLOAD_FAILED) {
+                        discard_reply_until_record = true;
+                        back_to_idle(c, "上传失败");
+                    }
                     else if (e.type == EVT_REPLY_AUDIO_START) enter_playing(c);
                     else if (e.type == EVT_BUSY || e.type == EVT_ERROR) back_to_idle(c, status_hint);
                     else if (e.type == EVT_BTN_DOWN) {
@@ -1450,8 +2101,10 @@ static void task_voice(void *pvParameters) {
                 back_to_idle(c, "没有录到声音");
             } else if (!c.upload_done && (now - c.proc_start) >= UPLOAD_TIMEOUT_MS) {
                 back_to_idle(c, "等待音频上传超时");
-            } else if (c.upload_done && (now - c.upload_done_at) >= REPLY_WAIT_TIMEOUT_MS) {
-                back_to_idle(c, "等待后端回复超时");
+            } else if (c.upload_done && (now - c.upload_done_at) >= (
+                           expect_resume.load() ? (REPLY_WAIT_TIMEOUT_MS + 30000UL) : REPLY_WAIT_TIMEOUT_MS)) {
+                // 断线续传再多等 30 秒；仍没有 audio_start 就回空闲，避免一直卡在「重连中」
+                back_to_idle(c, expect_resume.load() ? "等待续传超时" : "等待后端回复超时");
             }
         } else if (st == VOICE_PLAYING) {
             if (reply_drained.load() && !c.holding) { c.holding = true; c.hold_start = now; }
@@ -1504,6 +2157,12 @@ static void task_voice(void *pvParameters) {
             snprintf(line2, sizeof(line2), "%s", message);
             xSemaphoreGive(text_mutex);
             x = c.scroll_x;
+            break;
+        case VOICE_OTA_CONFIRM:
+            snprintf(line2, sizeof(line2), "否  是");
+            break;
+        case VOICE_OTA_UPDATING:
+            snprintf(line2, sizeof(line2), "更新中");
             break;
         }
         if (!drawn || x != last_x || strcmp(line1, last_l1) != 0 || strcmp(line2, last_l2) != 0) {
@@ -1591,8 +2250,10 @@ static bool rtos_objects_create() {
 }
 
 
-static bool create_task(TaskFunction_t fn, const char* name, uint32_t stack, UBaseType_t prio) {
-    BaseType_t ok = xTaskCreate(fn, name, stack, NULL, prio, NULL);
+static bool create_task(TaskFunction_t fn, const char* name, uint32_t stack, UBaseType_t prio, TaskHandle_t* out_handle) {
+    TaskHandle_t handle = NULL;
+    BaseType_t ok = xTaskCreate(fn, name, stack, NULL, prio, &handle);
+    if (out_handle) *out_handle = (ok == pdPASS) ? handle : NULL;
     if (ok != pdPASS) {
         Serial.printf("任务创建失败: %s 栈=%u 内部空闲=%u 最大块=%u\n",
                       name, (unsigned)stack,
@@ -1605,12 +2266,12 @@ static bool create_task(TaskFunction_t fn, const char* name, uint32_t stack, UBa
 
 static void FreertosTaskCreate() {
     // UploadTask 提前建，栈仍是 8KB。提前建是为了先拿到一块连续内部内存。
-    create_task(WiFiTask,    "WiFiTask",    3072, 2);
-    create_task(task_button, "button_task", 3072, 3);
-    upload_task_ok = create_task(UploadTask,  "UploadTask",  8192, 4);
-    create_task(PlayerTask,  "PlayerTask",  4096, 5);
-    create_task(task_voice,  "voice_task",  8192, 4);
-    create_task(AudioTask,   "AudioTask",   8192, 5);
+    create_task(WiFiTask,    "WiFiTask",    3072, 2, &th_wifi);
+    create_task(task_button, "button_task", 3072, 3, &th_button);
+    upload_task_ok = create_task(UploadTask,  "UploadTask",  8192, 4, &th_upload);
+    create_task(PlayerTask,  "PlayerTask",  4096, 5, &th_player);
+    create_task(task_voice,  "voice_task",  8192, 4, &th_voice);
+    create_task(AudioTask,   "AudioTask",   8192, 5, &th_audio);
     if (!upload_task_ok.load()) {
         Serial.println("警告：UploadTask 未就绪，录音无法上传");
     }
@@ -1620,6 +2281,8 @@ void setup() {
     Serial.begin(115200);
     delay(1000);
     Serial.println("ESP32-S3 AI语音助手 v2 启动");
+    Serial.printf("当前固件版本: %u\n", (unsigned)FIRMWARE_VERSION);
+    print_and_save_reset_reason();
     Serial.printf("loop栈=%u 内部空闲=%u 内部最大块=%u PSRAM空闲=%u PSRAM检测到=%s\n",
                   (unsigned)getArduinoLoopTaskStackSize(),
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -1627,6 +2290,7 @@ void setup() {
                   (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                   psramFound() ? "yes" : "no");
     ensure_opus_decoder();
+    // 下面两处故意停住发生在登记 loopTask 之前；delay 会让出 CPU，默认空闲看门狗不会反复复位
     if (!rtos_objects_create()) { while (1) delay(1000); }
     player_init();
     audio_init();
@@ -1634,9 +2298,11 @@ void setup() {
     WIFI_init();
     websocket_init();
     FreertosTaskCreate();
+    twdt_arm_after_tasks();
 }
 
 void loop() {
+    twdt_feed();
     // WiFi 没拿到 IP 之前不要去连 WebSocket，否则库会把失败的尝试也报成「WebSocket断开」。
     if (!prov_active.load() && WiFi.status() == WL_CONNECTED) {
         websocket_ensure_begun();

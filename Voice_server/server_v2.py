@@ -12,6 +12,7 @@ ESP32-S3 AI 语音助手 —— 后端 v2
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -63,6 +64,10 @@ app = FastAPI()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PENDING_META_FILE = os.path.join(BASE_DIR, "pending_response.json")
 PENDING_PCM_FILE = os.path.join(BASE_DIR, "pending_response.pcm")
+# 局域网 OTA：相对 server_v2.py 所在目录找 ota/firmware_数字.bin
+OTA_DIR = os.path.join(BASE_DIR, "ota")
+OTA_NAME_RE = re.compile(r"^firmware_(\d+)\.bin$", re.IGNORECASE)
+OTA_CHUNK_BYTES = 4096
 
 BYTES_PER_SECOND = 16000 * 2
 # 下行 Opus：20ms @ 16kHz 单声道 s16 = 320 采样 = 640 字节 PCM
@@ -87,6 +92,7 @@ OPUS_SEND_READ_BYTES = OPUS_PCM_FRAME_BYTES * 10
 PREFIX_ASR_MIN_NEW_BYTES = BYTES_PER_SECOND // 2  # 0.5 秒
 
 current_websocket: Optional[WebSocket] = None
+ota_active = False  # 正在给设备推固件时，回复发送任务让路
 connection_event = asyncio.Event()
 response_event = asyncio.Event()
 response_worker_task: Optional[asyncio.Task] = None
@@ -132,6 +138,156 @@ def ctrl(msg_type: str, **kwargs: Any) -> str:
     body = {"type": msg_type}
     body.update(kwargs)
     return json.dumps(body, ensure_ascii=False)
+
+
+def safe_int(value: Any, default: int = 0) -> int:
+    """JSON 字段转 int；非法类型/字符串不把整个 WebSocket 协程打崩。"""
+    try:
+        if value is None or value is False:
+            return default
+        if isinstance(value, bool):
+            return int(value)
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+# OTA 查询结果缓存：同一文件 mtime/size 不变时不重复算 SHA-256
+_ota_cache: dict[str, Any] = {"path": None, "mtime": None, "size": None, "sha256": None, "version": 0}
+
+
+def find_latest_firmware() -> tuple[Optional[str], int]:
+    """扫描 ota/ 下 firmware_数字.bin，返回 (路径, 版本)。没有则 (None, 0)。"""
+    if not os.path.isdir(OTA_DIR):
+        return None, 0
+    best_ver = -1
+    best_path: Optional[str] = None
+    try:
+        names = os.listdir(OTA_DIR)
+    except OSError as e:
+        print("读取 OTA 目录失败:", e)
+        return None, 0
+    for name in names:
+        m = OTA_NAME_RE.match(name)
+        if not m:
+            continue
+        ver = int(m.group(1))
+        if ver > best_ver:
+            best_ver = ver
+            best_path = os.path.join(OTA_DIR, name)
+    if best_path is None or best_ver < 0:
+        return None, 0
+    return best_path, best_ver
+
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _firmware_sha256_cached(path: str) -> tuple[int, str]:
+    """按 path+mtime+size 缓存摘要，避免每次 ota_query 都扫 1.4MB。"""
+    global _ota_cache
+    st = os.stat(path)
+    if (
+        _ota_cache.get("path") == path
+        and _ota_cache.get("mtime") == st.st_mtime
+        and _ota_cache.get("size") == st.st_size
+        and _ota_cache.get("sha256")
+    ):
+        return int(st.st_size), str(_ota_cache["sha256"])
+    digest = sha256_file(path)
+    _ota_cache = {
+        "path": path,
+        "mtime": st.st_mtime,
+        "size": st.st_size,
+        "sha256": digest,
+        "version": _ota_cache.get("version", 0),
+    }
+    return int(st.st_size), digest
+
+
+def build_ota_info(device_version: int) -> dict[str, Any]:
+    path, ver = find_latest_firmware()
+    if path is None or ver <= device_version:
+        return {
+            "available": False,
+            "version": ver if path is not None else 0,
+            "size": 0,
+            "sha256": "",
+            "path": path,
+        }
+    try:
+        size, digest = _firmware_sha256_cached(path)
+        # 固件头应是 ESP32 镜像魔数 0xE9，坏文件早点拒绝
+        with open(path, "rb") as f:
+            magic = f.read(1)
+        if not magic or magic[0] != 0xE9:
+            print("固件头不是 0xE9，拒绝:", path)
+            return {"available": False, "version": ver, "size": 0, "sha256": "", "path": path}
+    except OSError as e:
+        print("读取固件失败:", e)
+        return {"available": False, "version": 0, "size": 0, "sha256": "", "path": None}
+    if size <= 0:
+        return {"available": False, "version": ver, "size": 0, "sha256": "", "path": path}
+    return {
+        "available": True,
+        "version": ver,
+        "size": size,
+        "sha256": digest,
+        "path": path,
+    }
+
+
+async def send_firmware_over_ws(websocket: WebSocket, path: str, version: int, size: int, digest: str) -> None:
+    """先回 ota_begin，再分块发二进制，最后 ota_end。"""
+    global ota_active
+    if ota_active:
+        raise RuntimeError("已有 OTA 传输在进行")
+    ota_active = True
+    try:
+        # 给 response_worker 一点时间看到 ota_active 并停手，避免和固件二进制抢同一条 WS
+        await asyncio.sleep(0.05)
+        await send_json(
+            websocket,
+            "ota_begin",
+            ok=1,
+            version=version,
+            size=size,
+            sha256=digest,
+        )
+        sent = 0
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(OTA_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if current_websocket is not websocket:
+                    raise ConnectionError("WebSocket 已被新连接接管")
+                await websocket.send_bytes(chunk)
+                sent += len(chunk)
+                # 让出事件循环，弱网时也别把 loop 堵死
+                await asyncio.sleep(0)
+        if sent != size:
+            print(">>> OTA 发送字节数不一致", sent, size)
+            raise RuntimeError(f"OTA 发送字节数不一致 {sent}/{size}")
+        await send_json(
+            websocket,
+            "ota_end",
+            ok=True,
+            version=version,
+            size=size,
+            sha256=digest,
+        )
+        print(">>> OTA 发送完成 version=", version, "bytes=", sent)
+    finally:
+        ota_active = False
 
 
 class OpusDownlinkEncoder:
@@ -245,12 +401,18 @@ def load_pending_response() -> Optional[dict[str, Any]]:
     try:
         with open(PENDING_META_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
+        if not isinstance(data, dict):
+            print("pending meta 不是对象，丢弃")
+            return None
         total = int(os.path.getsize(PENDING_PCM_FILE))
+        if total <= 0:
+            print("pending pcm 为空，丢弃")
+            return None
         data["total_size"] = total
-        offset = max(0, min(int(data.get("pcm_offset", 0)), total))
+        offset = max(0, min(safe_int(data.get("pcm_offset"), 0), total))
         offset -= offset % 2
         data["pcm_offset"] = offset
-        data.setdefault("request_id", 0)
+        data["request_id"] = safe_int(data.get("request_id"), 0)
         data.setdefault("asr_text", "")
         data.setdefault("ai_text", "")
         data.setdefault("asr_sent", False)
@@ -258,7 +420,8 @@ def load_pending_response() -> Optional[dict[str, Any]]:
         data.setdefault("audio_started", False)
         data.setdefault("audio_end_sent", False)
         data.setdefault("pcm_complete", True)
-        data.setdefault("sub_cues", [{"pcm": 0, "off": 0}])
+        if not isinstance(data.get("sub_cues"), list):
+            data["sub_cues"] = [{"pcm": 0, "off": 0}]
         print("发现未发完的回复，PCM", offset, "/", total)
         return data
     except Exception as e:
@@ -969,6 +1132,9 @@ async def send_pending_response(websocket: WebSocket) -> str:
 
     try:
         while True:
+            if ota_active:
+                print(">>> OTA 进行中，回复发送让路")
+                return "replaced"
             if current_websocket is not websocket:
                 raise ConnectionError("WebSocket 已被新连接接管")
             if not pending_still_current(resp):
@@ -1003,6 +1169,9 @@ async def send_pending_response(websocket: WebSocket) -> str:
             if pcm:
                 cursor = 0
                 while True:
+                    if ota_active:
+                        print(">>> OTA 进行中，回复发送让路")
+                        return "replaced"
                     if current_websocket is not websocket:
                         raise ConnectionError("WebSocket 已被新连接接管")
                     if not pending_still_current(resp):
@@ -1111,6 +1280,9 @@ async def response_worker() -> None:
         await response_event.wait()
         send_fail_streak = 0
         while pending_response is not None:
+            if ota_active:
+                await asyncio.sleep(0.05)
+                continue
             if cancel_event.is_set():
                 print(">>> cancel：丢弃 pending")
                 delete_pending_response()
@@ -1421,14 +1593,18 @@ async def process_voice_request(pcm_data: bytes, request_id: int) -> None:
             if len(conversation_history) > MAX_HISTORY_MESSAGES:
                 # 摘要也要调大模型。放到后台，避免处理任务一直不结束，下一条录音被回 busy。
                 asyncio.create_task(asyncio.to_thread(summarize_conversation_history))
+        except asyncio.CancelledError:
+            print("处理任务被取消 id=", request_id)
+            raise
         except Exception as e:
             print("处理语音异常:", e)
-            await send_json(
-                current_websocket,
-                "error",
-                id=request_id,
-                msg="服务器处理异常",
-            )
+            if not cancel_event.is_set():
+                await send_json(
+                    current_websocket,
+                    "error",
+                    id=request_id,
+                    msg="服务器处理异常",
+                )
 
 
 def alloc_request_id() -> int:
@@ -1491,20 +1667,106 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             if "text" in message:
                 text = message["text"]
+                if text is None:
+                    continue
+                if len(text) > 4096:
+                    print("控制帧过长，忽略 len=", len(text))
+                    continue
                 try:
                     data = json.loads(text)
                 except json.JSONDecodeError:
                     print("JSON 解析失败:", text[:80])
                     continue
+                if not isinstance(data, dict):
+                    print("JSON 根节点不是对象，忽略")
+                    continue
 
                 message_type = data.get("type")
-                req_id = int(data.get("id") or 0)
+                if not isinstance(message_type, str) or not message_type:
+                    print("缺少 type，忽略")
+                    continue
+                req_id = safe_int(data.get("id"), 0)
 
                 if message_type == "hello":
                     await send_json(websocket, "ack", msg="hello")
                     continue
 
+                if message_type == "ota_query":
+                    dev_ver = safe_int(data.get("version"), 0)
+                    info = build_ota_info(dev_ver)
+                    print(
+                        ">>> ota_query device=",
+                        dev_ver,
+                        "available=",
+                        info["available"],
+                        "latest=",
+                        info["version"],
+                    )
+                    await send_json(
+                        websocket,
+                        "ota_info",
+                        available=1 if info["available"] else 0,
+                        version=int(info["version"]),
+                        size=int(info["size"]),
+                        sha256=info["sha256"] or "",
+                    )
+                    continue
+
+                if message_type == "ota_begin":
+                    want_ver = safe_int(data.get("version"), 0)
+                    if ota_active:
+                        await send_json(websocket, "ota_begin", ok=0, msg="正在更新中")
+                        continue
+                    # 设备端版本用 0 再查一次最新；这里按请求的版本核对文件
+                    path, ver = find_latest_firmware()
+                    if path is None or ver <= 0:
+                        await send_json(websocket, "ota_begin", ok=0, msg="没有可更新固件")
+                        continue
+                    if want_ver and want_ver != ver:
+                        await send_json(websocket, "ota_begin", ok=0, msg="固件版本不匹配")
+                        continue
+                    try:
+                        size, digest = _firmware_sha256_cached(path)
+                        with open(path, "rb") as f:
+                            magic = f.read(1)
+                        if not magic or magic[0] != 0xE9:
+                            await send_json(websocket, "ota_begin", ok=0, msg="不是固件镜像")
+                            continue
+                    except OSError as e:
+                        print("OTA 打开固件失败:", e)
+                        await send_json(websocket, "ota_begin", ok=0, msg="读取固件失败")
+                        continue
+                    if size <= 0:
+                        await send_json(websocket, "ota_begin", ok=0, msg="固件为空")
+                        continue
+                    # 升级期间丢掉正在发的回答，避免和固件二进制抢通道
+                    if pending_response is not None or (
+                        processing_task is not None and not processing_task.done()
+                    ):
+                        abandon_current_reply(interrupted=True)
+                    receiving_audio = False
+                    audio_buffer.clear()
+                    last_prefix_asr_len = 0
+                    live_asr.reset()
+                    print(">>> ota_begin version=", ver, "size=", size)
+                    try:
+                        await send_firmware_over_ws(websocket, path, ver, size, digest)
+                    except (WebSocketDisconnect, ConnectionError) as e:
+                        print(">>> OTA 发送中断开:", e)
+                        raise
+                    except Exception as e:
+                        print(">>> OTA 发送异常:", e)
+                        try:
+                            await send_json(websocket, "ota_begin", ok=0, msg="发送失败")
+                        except Exception:
+                            pass
+                    continue
+
                 if message_type == "cancel":
+                    if ota_active:
+                        # 升级中设备端按键本应失效；若仍发来 cancel，只回 ack，不打断 OTA 传文件
+                        await send_json(websocket, "ack", id=req_id or 0, msg="cancelled")
+                        continue
                     await handle_cancel(req_id or current_req_id)
                     receiving_audio = False
                     audio_buffer.clear()
@@ -1513,6 +1775,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     continue
 
                 if message_type == "audio_start":
+                    if ota_active:
+                        await send_json(websocket, "busy", id=req_id or 0, msg="正在更新固件")
+                        continue
                     # 播放中打断后马上重新录音：不要回 busy 把屏幕停在「上一次请求仍在处理」。
                     # 丢掉旧回答的音频，对话记忆留下，然后收下这次录音。
                     if pending_response is not None or (
@@ -1552,6 +1817,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
                     pcm_data = bytes(audio_buffer)
                     audio_buffer.clear()
+                    last_prefix_asr_len = 0
+                    if len(pcm_data) & 1:
+                        pcm_data = pcm_data[:-1]
+                    if not pcm_data:
+                        print(">>> 忽略空的 audio_end（对齐后无音频）")
+                        continue
                     rid = current_req_id
                     processing_task = asyncio.create_task(
                         process_voice_request(pcm_data, rid)
@@ -1563,15 +1834,29 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 continue
 
             if "bytes" in message:
+                # 设备端升级时不应再上传 PCM；若误发也丢弃
+                if ota_active:
+                    continue
                 if not receiving_audio:
                     continue
                 chunk = message["bytes"]
                 if not chunk:
                     continue
+                # 异常大包直接丢，防止内存被异常客户端撑爆
+                if len(chunk) > 64 * 1024:
+                    print(">>> 异常大 PCM 包，忽略 len=", len(chunk))
+                    continue
+                # 16-bit PCM 按偶数字节对齐；奇数末尾丢掉 1 字节
+                if len(chunk) & 1:
+                    chunk = chunk[:-1]
+                    if not chunk:
+                        continue
                 room = MAX_UPLOAD_PCM_BYTES - len(audio_buffer)
                 if room <= 0:
                     print(">>> 录音缓冲已满，忽略后续 PCM bytes=", len(audio_buffer))
                     continue
+                if room & 1:
+                    room -= 1
                 if len(chunk) > room:
                     audio_buffer.extend(chunk[:room])
                     print(">>> 录音达到上限，截断并结束本轮 bytes=", len(audio_buffer))
